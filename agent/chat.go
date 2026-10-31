@@ -161,7 +161,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
 	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
+		// guard → 悬空承诺续跑 → 重复调用熔断，由内到外包三层。
+		opts.Hooks = NewRepetitionBreakerHooks(NewDanglingNudgeHooks(c.guard.Hooks(), "chat "+agentKey), "chat "+agentKey)
+	} else {
+		opts.Hooks = NewRepetitionBreakerHooks(nil, "chat "+agentKey)
 	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx

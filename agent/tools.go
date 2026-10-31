@@ -1282,11 +1282,23 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
+				msg := fmt.Sprintf("intent created: %d", ids[0])
+				// 未点名技能时回候选（点名率是技能采用率的瓶颈，见 skillnudge.go）。
+				if hint := skillNamingHint([]string{items[0].Summary}); hint != "" {
+					msg += "\n" + hint
+				}
+				return actool.Text(msg), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			summaries := make([]string, len(items))
+			for i, it := range items {
+				summaries[i] = it.Summary
+			}
+			if hint := skillNamingHint(summaries); hint != "" {
+				out["skill_hint"] = hint
 			}
 			return jsonResult(out)
 		})

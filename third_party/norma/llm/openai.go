@@ -211,7 +211,8 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			return
 		}
 		for attempt := 0; ; attempt++ {
-			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+			wctx, wd := startIdleWatchdog(ctx, DefaultSSEIdleTimeout)
+			resp, err := doStream(wctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
 				r.Header.Set("content-type", "application/json")
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 				r.Header.Set("accept", "text/event-stream")
@@ -226,6 +227,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			// event was yielded — a retry only happens when nothing was, so the
 			// consumer never sees duplicated content across attempts.
 			scan := newSSEScanner(resp.Body)
+			defer wd.stop()
 			started := map[int]bool{}
 			var stopReason string
 			var usage Usage
@@ -234,6 +236,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			var streamErr error
 			for {
 				_, data, serr := scan.next()
+				wd.reset()
 				if serr == io.EOF {
 					break
 				}

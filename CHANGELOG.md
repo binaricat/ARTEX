@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+### 技能体系
+
+#### 新增的功能
+
+- **攻击技能族**：此前内置技能只有侦察类（api-recon 明确禁止漏洞利用），worker 发现可疑端点后只能裸用 Bash 自由发挥。新增一套与 api-recon 同规范的利用阶段技能：**attack-playbook**（攻击总纲：攻击面分类、路线组合、技能路由与全族红线）、**injection-exploit**（SQL/NoSQL/命令/SSTI 统一方法论）、**authz-bypass**（未授权/IDOR/垂直越权/JWT/会话缺陷）、**file-upload-exploit**（上传绕过矩阵与验证）、**ssrf-exploit**（协议面/内网探测/云元数据）、**xss-exploit**（上下文判别与执行验证）、**brute-force**（登录/目录/参数限速爆破）。每个技能带分 Phase 流程、完成定义、与 insert_assets / report_finding / traffic_refs 的契约，脚本为 Python3 stdlib-only 参考模板（默认保守限速）。api-recon 的 SKILL.md 增加「交接：从侦察到攻击」一节，侦察产出的可疑信号按 attack_surface 标注进资产 props 后交由技能族承接。设计说明见 docs/攻击技能族.md；启用方式为在 Agent 管理页把技能勾选给 worker / pentest。
+- **攻击技能族第二批（深层技术）**：**component-exploit**（组件/中间件 N-day：指纹确认→无害探针实际触发→最小利用，杜绝「版本匹配即报漏洞」）、**deserialization-exploit**（反序列化：URLDNS/sleep 无害探针，可达性/RCE 面分级结论，禁真 gadget 落地）、**race-condition**（竞态：last-byte 同步/栅栏并发探针，只打自己的可回滚对象，命中即停）、**cache-poisoning**（缓存投毒/欺骗：冷路径自证、二次无头命中判定）、**graphql-exploit**（introspection/字段建议/别名批量+鉴权矩阵）、**logic-abuse**（业务逻辑：状态机还原→非法转移→最小证明，AI 相对扫描器的核心优势面）、**chain-attack**（利用链编排：证据组合、前置排序、环间校验、链叙述上报）。injection-exploit 参考补 XXE 与路径穿越/LFI 节；ssrf-exploit 新增 callback_server.py（唯一 token 回连记账，供 SSRF/反序列化/缓存验证复用）。attack-playbook 路由表同步扩容并新增「链的转折点」规则。
+- **技能族生态（靶场 / 遥测 / 军械库）**：①自证靶场 tools/selftest——stdlib 故意含漏洞应用 + 13 项回归记分卡（技能 lint、SQLi/IDOR/竞态/上传/目录爆破/SSRF 回连检测脚本打靶、靶场语义自检），当前 13/13；回归过程发现并修复 3 个检测脚本真实缺陷（injection_probe GET 请求丢弃 body 参数、payload 未拼接原值、brute 空后缀变点号），idor_diff 增加「同体响应」命中判定与 {id}/{ID} 双占位符。②遥测 tools/telemetry/skill-telemetry.sql + docs/技能遥测.md——基于 skill_usage 账本（含 found=false 未命中）与 findings 的七查进化循环。③工具军械库：宿主机安装 nuclei v3.11.1 / ffuf v2.3.0 / sqlmap 1.10.x（tools/bin，gitignored），tools 表种 kind=shell 声明绑 worker/pentest，新增 tool-armory 技能定义分工与红线（工具只做吞吐与深度，判定标准仍是各攻击技能的无害探针）。
+- **第四批（覆盖缺口 + 工程化）**：①新技能 **misconfig-exploit**（配置类缺陷：开放重定向、CORS 反射+凭据语义、子域接管悬空指纹——止步指纹确认不注册平台资源、安全响应头、目录列表）+ scripts/misconfig_probe.py（五种模式批量探测）。②技能回归进 CI（.github/workflows/skill-regression.yml：py_compile + 13 项记分卡，push/PR 触发 skills/** 或 tools/selftest/** 变更）。③遥测新增 Q8 规划者点名率（意图 summary 含「（技能: 」标记比例）。④杀软共存：docs/杀软共存.md（360/Defender 白名单配置、误报申诉渠道、代码卫生规则清单）；callback_server 默认监听从 0.0.0.0 收紧到 127.0.0.1。
+
+#### 修复的问题
+
+- **网关把「本期额度用尽」包装成 401 时的故障转移**：MiMo/Lark 网关返回 `401 Unauthorized: LLMGateway API key reached its current period usage limit`，而额度判定对 401 一律按鉴权失败排除、`periodUsageCap` 也匹配不到该措辞 → 判定为「不可转移」，任务被钉死在耗尽 profile 上原地空转数小时（实测 task 9 19:42–21:52 零进展）。现在 401 只在**没有周期额度语义**时才按鉴权失败处理，`periodUsageCap` 补 `current/period usage limit|cap|exhausted` 措辞（新增 agent/quota_401_test.go：3 正例 7 负例，含 `invalid api key`/`insufficient_quota`/403/亚分钟窗口不得触发）。
+- **server_logs 混入非法 UTF-8 导致整表读不出来**：一行带本地码页字节的日志（Windows 下 PowerShell 输出的 GBK 字节）会让后续所有日志查询与日志页读取报 `invalid byte sequence for encoding UTF8`。现在写入前做 UTF-8 清洗（非法字节替换为 U+FFFD），丢失位置仍可见。
+- **技能文件路径在 Windows 上返回反斜杠**：`skillRelPath` 用 `filepath.Clean`、`walkSkillFiles` 用 `filepath.Rel`，Windows 下把 `/` 转成 `\\`，与前端按 `/` 建树不一致（TestSkillRelPath/TestExecPython 因此失败）。改用 `path.Clean`/`filepath.ToSlash`，跨平台统一为 `/`。
+
+#### 新增的功能
+
+- **意图技能点名提示**（agent/skillnudge.go）：add_intent 结果里，对未点名技能的意图回候选建议（按信号词映射到攻击技能族，最多 3 个）。动机是实测数据：planner 提示词要求点名后，55 条意图仅 6 条点名（11%），但凡点名的意图 worker 都真实加载了对应技能——瓶颈在点名率，用工具层反馈比提示词约束更硬。
+- **领取后静默回退的日志**（server/engine.go）：runIntent 开局上下文不可用而回退 open 原本无声，现补 info 日志，便于定位同意图被反复领取的循环。
+
+### 运行时会话治理
+
+#### 新增的功能
+
+- **重复调用熔断**（agent/breaker.go）：一次 run 内同一工具、同一参数（JSON 归一化后同键）放行上限 3 次，此后同参调用直接拦截并回注「换策略」指令。来源是 task 9 实测：单意图一轮重复 list_assets 1625 次烧光预算。worker / chat / mainagent 三条运行路径全部接入（guard → 悬空承诺续跑 → 熔断逐层包裹），内层改写过的参数按改写后形态判重；纯委托 Stop，不影响续跑判定。
+- **领取后静默回退补日志**（server/engine.go）：runIntent 开局发现执行上下文已不可用（暂停/删除/取消）时把意图回退 open 原本无声——正是 task 9 里同意图被 work#1/2/3 反复领取（#4663 33 分钟内 12+ 次）、终态落库竞态 20 次的可疑通道，现补 info 日志，部署后即可定位是哪类取消在驱动循环。
+
+#### 修改的功能
+
+- **内置 agent 提示词默认值**：worker/pentest 追加「主机环境与防空转纪律」（PowerShell 环境、批量工作先 Write python 脚本再执行、同参 3 次必换策略、长参数截断的拆分办法）；planner 追加「意图文案纪律」（summary ≤60 字，细节进 fact/资产 props，断点续跑只写一句话增量）；mainagent 追加「反轮询纪律」。注意：内置模板只对新建库播种，存量库的对应 agent 提示词已通过版本化追加同步（worker v2 / planner v3 / mainagent v2 / pentest v2）。
+
 ### LLM 适配层
 
 #### 修复的问题

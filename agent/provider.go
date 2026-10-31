@@ -288,13 +288,19 @@ func (c Config) NewProvider() (llm.Provider, error) {
 // request-rate text, authentication failures, network errors, and server
 // failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
+
+// authOnlyHTTPStatus 是 401 的窄判定：网关常把「API key 本期额度用尽」包装成 401
+// Unauthorized（实测 MiMo/Lark 网关：「Unauthorized: LLMGateway API key reached its
+// current period usage limit」）。仅当同一响应里没有任何周期额度语义时才按鉴权失败
+// 处理、拒绝转移；一旦命中 periodUsageCap，就交给额度判定推进链。
+var authOnlyHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*401\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
 // periodUsageCap matches a spend cap measured over a billing period (day/week/
 // month/period), which gateways still label rate_limit_error even though it
 // cannot clear while a task is running. Checked before transientQuotaLimit so a
 // machine-readable code in the same body does not cancel the failover.
-var periodUsageCap = regexp.MustCompile(`(?i)(?:\b(?:daily|weekly|monthly)\s+(?:usage|spend|consumption|request|call|token|credit)?\s*limit|(?:usage|spend|consumption|credit)\s+(?:limit|cap)\s+(?:exceeded|reached)|maximum\s+\$?\s?[\d.,]+(?:\s+\w+){0,3}\s*(?:per|/)\s*(?:day|week|month|period|24\s?hours?)|(?:每日|每天|当日|每月|本月|每周)\s*(?:调用|请求|消费|使用)?\s*(?:上限|限额))`)
+var periodUsageCap = regexp.MustCompile(`(?i)(?:\b(?:daily|weekly|monthly)\s+(?:usage|spend|consumption|request|call|token|credit)?\s*limit|(?:usage|spend|consumption|credit)\s+(?:limit|cap)\s+(?:exceeded|reached)|current\s+period\s+usage\s+limit|period\s+usage\s+(?:limit|cap|exhausted)|maximum\s+\$?\s?[\d.,]+(?:\s+\w+){0,3}\s*(?:per|/)\s*(?:day|week|month|period|24\s?hours?)|(?:每日|每天|当日|每月|本月|每周)\s*(?:调用|请求|消费|使用)?\s*(?:上限|限额))`)
 
 // subMinuteWindow names the short sliding windows ("1 minute", "per second",
 // rpm) that self-recover. RE2 has no lookahead, so the window is ruled out up
@@ -306,13 +312,19 @@ func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
 	// Authentication/authorization and provider-side 5xx failures never rotate,
 	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
+	// 401 只在「没有周期额度语义」时算鉴权失败；带 period usage limit 的 401 是
+	// 网关对额度耗尽的包装，必须推进链（见 authOnlyHTTPStatus 注释）。
+	isPeriodCap := periodUsageCap.MatchString(message)
+	if authOnlyHTTPStatus.MatchString(message) && !isPeriodCap {
+		return false
+	}
+	if nonFailoverHTTPStatus.MatchString(message) && !isPeriodCap {
 		return false
 	}
 	if subMinuteWindow.MatchString(message) {
 		return false
 	}
-	if periodUsageCap.MatchString(message) {
+	if isPeriodCap {
 		return true
 	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota

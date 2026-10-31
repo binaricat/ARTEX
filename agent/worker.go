@@ -468,9 +468,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
 	}
-	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
-		opts.Hooks = hooks
-	}
+	// 重复调用熔断（见 breaker.go）：包在最外层，即便无 guard 也生效；
+	// typed-nil guard: only set when concrete (avoids harness panic)。
+	opts.Hooks = NewRepetitionBreakerHooks(hooks, fmt.Sprintf("worker %s intent #%d", name, intent.ID))
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)

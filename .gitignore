@@ -72,3 +72,10 @@ Thumbs.db
 /_d.json
 /_h*.txt
 /_test.log
+/tools/bin/
+/tools/selftest/out-*/
+/tools/selftest/up*/
+/tools/selftest/cb.jsonl
+/tools/selftest/race-req.txt
+/tools/selftest/wl.txt
+

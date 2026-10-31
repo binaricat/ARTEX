@@ -607,7 +607,7 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	}
 	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
 	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || (!isThinkingOnlyTurn(messages) && !agent.IsDanglingCommitmentTurn(messages)) {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -988,6 +988,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+		} else {
+			// 回退成功原本是静默的——task 9 出现同意图被多 slot 反复领取/终态落库竞态，
+			// 需要这条日志定位是哪类取消(暂停/删除/截止)在驱动 running→open 循环。
+			log.Printf("[worker %s] task %s 意图 #%d 开局执行上下文不可用(暂停/删除/取消),已回退 open 待重领", name, t.ID, intent.ID)
 		}
 		return true
 	}

@@ -112,7 +112,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			yield(StreamEvent{}, err)
 			return
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+		wctx, wd := startIdleWatchdog(ctx, DefaultSSEIdleTimeout)
+		defer wd.stop()
+		resp, err := doStream(wctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("x-api-key", p.cfg.APIKey)
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
@@ -126,6 +128,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 		scan := newSSEScanner(resp.Body)
 		for {
 			_, data, serr := scan.next()
+			wd.reset()
 			if serr == io.EOF {
 				return
 			}

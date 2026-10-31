@@ -137,7 +137,11 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			yield(StreamEvent{}, err)
 			return
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
+		// 空闲看门狗:帧间静默超过 DefaultSSEIdleTimeout 判定网关挂死,取消请求让
+		// 读取立刻解阻塞,错误交给上层重试/故障转移,而不是无声挂住整个回合。
+		wctx, wd := startIdleWatchdog(ctx, DefaultSSEIdleTimeout)
+		defer wd.stop()
+		resp, err := doStream(wctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
 			p.setHeaders(r)
 			r.Header.Set("accept", "text/event-stream")
 		}, "openai-responses")
@@ -149,6 +153,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		scan := newSSEScanner(resp.Body)
 		for {
 			event, data, serr := scan.next()
+			wd.reset()
 			if serr == io.EOF {
 				return
 			}
@@ -198,10 +203,11 @@ func parseResponsesFrame(event, data string) ([]StreamEvent, bool, error) {
 				Reason string `json:"reason"`
 			} `json:"incomplete_details"`
 			Usage *orUsage `json:"usage"`
+			// Relay variant (open.bigmodel.cn): response.failed nests the error
+			// inside the response object instead of the top level.
+			Error *orError `json:"error"`
 		} `json:"response"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error *orError `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
 		return nil, false, nil // tolerate keepalives / non-JSON
@@ -267,11 +273,26 @@ func parseResponsesFrame(event, data string) ([]StreamEvent, bool, error) {
 		}
 		return []StreamEvent{ev}, true, nil
 	case "response.failed", "error":
-		msg := "stream error"
-		if f.Error != nil {
-			msg = f.Error.Message
+		// Gateways disagree on where the failure payload lives: OpenAI puts it at
+		// the top level, bigmodel-style relays nest it in response.error. Keep the
+		// code in the message — quota routing upstream keys on markers such as
+		// "insufficient_quota" that some relays put only in the code field.
+		e := f.Error
+		if e == nil {
+			e = f.Response.Error
 		}
-		return nil, false, fmt.Errorf("openai-responses: %s", msg)
+		if e == nil {
+			return nil, false, fmt.Errorf("openai-responses: stream error")
+		}
+		code, message := strings.TrimSpace(e.Code), strings.TrimSpace(e.Message)
+		switch {
+		case code != "" && message != "":
+			return nil, false, fmt.Errorf("openai-responses: %s: %s", code, message)
+		case code != "":
+			return nil, false, fmt.Errorf("openai-responses: %s", code)
+		default:
+			return nil, false, fmt.Errorf("openai-responses: %s", message)
+		}
 	}
 	return nil, false, nil
 }
@@ -296,6 +317,13 @@ func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRe
 		return Message{}, "", Usage{}, err
 	}
 	return parseResponsesResponse(raw)
+}
+
+// orError is the Responses API failure payload. Code carries machine-readable
+// reasons (insufficient_quota, quota_exceeded, …); some relays fill only code.
+type orError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type orUsage struct {
@@ -342,14 +370,15 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
 		Usage *orUsage `json:"usage"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error *orError `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
+		if c := strings.TrimSpace(r.Error.Code); c != "" && strings.TrimSpace(r.Error.Message) != "" {
+			return Message{}, "", Usage{}, fmt.Errorf("openai-responses: %s: %s", c, r.Error.Message)
+		}
 		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: %s", r.Error.Message)
 	}
 	var usage Usage
