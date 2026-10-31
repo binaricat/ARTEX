@@ -251,6 +251,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
+	// 审计类表(llm_records/activity)的保留期清理：此前没有任何保留策略，长期运行
+	// 无限增长（实测 3 GB / 51 万行）。阈值见 db.RetentionFromSettings。
+	s.startRetentionWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
 }

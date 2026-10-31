@@ -512,6 +512,20 @@ WHERE task_id=$1 AND profile_id=$2`, taskID, profileID, reason); err != nil {
 			return out, err
 		}
 	}
+	// 同 key 的兄弟条目一起标记：网关额度是按 api key 计的，同一个 key 下的另一个
+	// profile（同一网关的另一个模型）必然同时失效。不一起标记的话，链会先切到它、
+	// 再撞一次完全相同的 401 才继续前进——2026-10-31 实测链上 4→7 就是这样白费了
+	// 一个链位，还让每轮多等一次超时。
+	if _, err := tx.Exec(`UPDATE task_llm_profiles t
+SET status='quota_exhausted',
+    last_error = $3 || ' (same api key as profile ' || $2 || ')',
+    exhausted_at = now()
+  FROM llm_profiles a, llm_profiles b
+ WHERE t.task_id = $1 AND t.status = 'ready'
+   AND a.id = $2 AND b.id = t.profile_id
+   AND b.base_url = a.base_url AND b.api_key = a.api_key`, taskID, profileID, reason); err != nil {
+		return out, err
+	}
 	if active.Valid && active.Int64 != profileID {
 		next := active.Int64
 		out.NextProfileID = &next

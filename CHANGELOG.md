@@ -24,6 +24,15 @@
 - **意图技能点名提示**（agent/skillnudge.go）：add_intent 结果里，对未点名技能的意图回候选建议（按信号词映射到攻击技能族，最多 3 个）。动机是实测数据：planner 提示词要求点名后，55 条意图仅 6 条点名（11%），但凡点名的意图 worker 都真实加载了对应技能——瓶颈在点名率，用工具层反馈比提示词约束更硬。
 - **领取后静默回退的日志**（server/engine.go）：runIntent 开局上下文不可用而回退 open 原本无声，现补 info 日志，便于定位同意图被反复领取的循环。
 
+### 进程与数据治理（2026-11-01）
+
+#### 新增的功能
+
+- **单实例互斥锁**（cmd/artex/instlock*.go）：启动时对 data 目录加 OS 级独占锁（Windows `LockFileEx` / Unix `flock`），拿不到锁的第二个实例打印一句明确日志后**以退出码 0 干净退出**，不再进入 store/engine 初始化。这修的是今晚实测的事故：两个 artex 并存 → 抢不到端口的那个先执行 `ResetRunningIntents()` 把正在运行的实例手里的 running 意图重置成 open → 同一意图被多个 worker 重复执行、终态写入报 `state changed concurrently`；start.bat 随后 60s 一次重启，累计 172 次 bind 失败 / 93 次异常退出。
+- **审计表保留策略**（db/retention.go + server/retention_worker.go）：`llm_records` / `activity` 此前只有「删除任务」时才顺带清行，长期运行无限增长（实测 llm_records 3 GB / 1.3 万行、activity 57.7 万行 / 510 MB）。新策略启动即跑一次、之后每 6 小时：报文保留 3 天（超期只清 `request_body/response_body/raw_request/raw_response`，token/延迟/状态等元数据保留）、整行保留 30 天、activity 保留 30 天；三项可用 settings 的 `llm_record_payload_days` / `llm_record_retention_days` / `activity_retention_days` 单独设为 0 关闭。
+- **LLM 记录写入侧截断**（db/commands.go）：实测出现过单行 157 MB 的记录（整轮请求 + 原始 SSE 帧全量落库）。现在四个大字段各截断到 256 KiB（按 rune 边界回退，尾部标注总字节数），排障仍能看到请求/响应的形态与长度。
+- **同 api key 的链条目一起熔断**（db/task_context.go）：网关额度按 key 计，同一 key 下的另一个 profile 必然同时失效。一个条目被判额度耗尽时，链上同 `(base_url, api_key)` 的其它 ready 条目一并标记 `quota_exhausted`，避免链先切到它、再撞一次完全相同的 401（实测 4→7 白费一个链位）。
+- **测试配置兜底**（config/config.go）：`Path()` 增加了「向上查找同时含 go.mod 与 config.json 的仓库根」的兜底，`go test ./db` 这类在包目录下运行的命令不再需要手工设 `ARTEX_PG_DSN`；生产（二进制旁有 config.json）不受影响。
 ### 运行时会话治理
 
 #### 新增的功能
