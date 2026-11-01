@@ -135,6 +135,7 @@ type Engine struct {
 	steerBox map[int64][]string
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	planFail     sync.Map // taskID -> *int32, 连续失败的规划轮数(驱动失败重试退避)
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -797,6 +798,51 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+// plannerRetryBase 是一轮规划失败后的重试退避基数：15s 起步、每次失败线性增长，
+// 上限为任务自身的 planner 心跳间隔（因此不会比「等心跳」更慢）。
+const plannerRetryBase = 15 * time.Second
+
+// plannerRetryBackoff 返回第 fails 次连续失败后的重试延迟。
+func plannerRetryBackoff(fails int, ceiling time.Duration) time.Duration {
+	if fails < 1 {
+		fails = 1
+	}
+	d := time.Duration(fails) * plannerRetryBase
+	if ceiling > 0 && d > ceiling {
+		return ceiling
+	}
+	return d
+}
+
+// bumpPlannerFailure counts one failed planning round for the task.
+func (e *Engine) bumpPlannerFailure(taskID string) int {
+	v, _ := e.planFail.LoadOrStore(taskID, new(int32))
+	return int(atomic.AddInt32(v.(*int32), 1))
+}
+
+// clearPlannerFailure resets the streak after a round that did not fail.
+func (e *Engine) clearPlannerFailure(taskID string) {
+	e.planFail.Delete(taskID)
+}
+
+// schedulePlannerRetry re-arms exactly one planning round after the failure
+// backoff. It is a nudge, not a loop: the round it wakes either succeeds (streak
+// cleared) or fails again and schedules the next, longer one.
+func (e *Engine) schedulePlannerRetry(ctx context.Context, t *Task, ceiling time.Duration) {
+	fails := e.bumpPlannerFailure(t.ID)
+	delay := plannerRetryBackoff(fails, ceiling)
+	log.Printf("[planner] task %s 将在 %v 后重试规划(连续失败 %d 次)", t.ID, delay, fails)
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			t.Notify()
+		}
+	}()
+}
+
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
 	// 心跳定时器在 loop 入口臂 = 从任务 start 计时:即使是跳过首轮 planner 的 seed 任务
@@ -882,7 +928,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			// 失败的一轮必须自己安排重试。循环其余部分只等「边沿触发」和心跳，而前沿为空
+			// 时不会产生任何边沿（没有 worker 收工、没有新发现），任务就会一直静置到下一次
+			// 心跳——2026-11-01 实测 planner 报错后 2.5 分钟零进展（open/running 意图都是 0），
+			// 网关抖动频繁时每个失败轮都要赔上一整个心跳周期。退避上限取心跳间隔，所以不会
+			// 比现状更慢；成功一轮后计数清零。
+			e.schedulePlannerRetry(ctx, t, interval)
 		case met:
+			e.clearPlannerFailure(t.ID)
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
@@ -893,6 +946,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 归为 stopped(而非 blocked)。
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
+			e.clearPlannerFailure(t.ID)
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
 		e.touch(t.ID)
