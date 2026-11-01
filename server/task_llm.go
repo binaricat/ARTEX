@@ -100,6 +100,12 @@ type taskLLMStreamHooks struct {
 	current    func() (taskLLMSelection, error)
 	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
 	transition func(taskLLMSelection, db.TaskLLMTransition, error)
+	// noteFail / noteOK 把任务链的调用结果反馈给进程级熔断器。绑定/全局路径由 llmpool
+	// 自己记账，而任务链返回的是裸 provider——此前完全不记，于是链上的 profile 永远
+	// 不会冷却：上游「无可用通道」时整条链钉死在同一个模型上（2026-11-01 实测卡住数
+	// 分钟，同时另外 7 个 ready 的配置一次没用上）。两者都可为 nil。
+	noteFail func(taskLLMSelection, error)
+	noteOK   func(taskLLMSelection)
 }
 
 // current resolves the provider this role runs on, by precedence:
@@ -132,6 +138,17 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
+		// 链上当前配置正在冷却（连续失败被熔断）时，本次调用临时改用链内下一个就绪
+		// 且未冷却的条目：某个模型上游整体不可用时（网关 500 "No available channel"），
+		// 只靠「同 provider 重试 + 额度推进」会让整条链钉死在那一个模型上——2026-11-01
+		// 实测因此停摆 6 分钟以上，而链上还有 2 个 ready 配置未被使用。链本身不动，
+		// 冷却窗口一过自动回到原配置。
+		if r.s.llmHealth != nil && r.s.llmHealth.IsOpen(sel.profileID) {
+			if alt, ok := r.s.chainProfileAfter(taskNum, sel.profileID); ok {
+				log.Printf("[task-llm] task %s 配置 #%d 冷却中,本次改用链上 #%d", r.taskID, sel.profileID, alt)
+				sel.profileID = alt
+			}
+		}
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
@@ -145,6 +162,43 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	}
 	sel.provider, sel.retry = prov, cfg.Retry
 	return sel, nil
+}
+
+// chainProfileAfter resolves the first chain entry after `after` that is both ready
+// and not cooling, so one tripped profile cannot pin the whole chain.
+func (s *Server) chainProfileAfter(taskID, after int64) (int64, bool) {
+	if s.m == nil || s.m.pg == nil {
+		return 0, false
+	}
+	entries, err := s.m.pg.TaskLLMProfiles(taskID)
+	if err != nil {
+		return 0, false
+	}
+	// 方法值需要在 nil 接收者上仍安全：注册表缺失时一律视为「未冷却」。
+	open := func(id int64) bool { return s.llmHealth != nil && s.llmHealth.IsOpen(id) }
+	return pickChainProfileAfter(entries, after, open)
+}
+
+// pickChainProfileAfter is the pure selection rule behind chainProfileAfter: walk the
+// chain in order, start after the current entry, and take the first READY entry whose
+// breaker is closed. No wrap-around (matching the quota-advance rule) and no mutation:
+// ok=false leaves the caller on its current profile (fail open).
+func pickChainProfileAfter(entries []db.TaskLLMProfile, after int64, open func(int64) bool) (int64, bool) {
+	seen := false
+	for _, e := range entries {
+		if e.ProfileID == after {
+			seen = true
+			continue
+		}
+		if !seen || e.Status != "ready" {
+			continue
+		}
+		if open != nil && open(e.ProfileID) {
+			continue
+		}
+		return e.ProfileID, true
+	}
+	return 0, false
 }
 
 // activeCfg resolves the task's currently-active LLM config, mirroring current()'s
@@ -217,6 +271,26 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 		transition: func(selection taskLLMSelection, transition db.TaskLLMTransition, cause error) {
 			r.s.emitTaskLLMTransition(selection.task, transition, cause)
 		},
+		// profileID>0 才是任务链路径（绑定/全局由 pool 记账），也只对它记账。
+		// hard=false：瞬时/上游故障走「连续 N 次才熔断」，确定性拒绝不在这里判。
+		noteFail: func(selection taskLLMSelection, cause error) {
+			if r.s.llmHealth == nil || selection.profileID <= 0 || cause == nil {
+				return
+			}
+			if errors.Is(cause, context.Canceled) {
+				return // 调用方主动取消，不是后端的问题，不能算它一次失败
+			}
+			if r.s.llmHealth.Trip(selection.profileID, cause.Error(), false) {
+				log.Printf("[task-llm] task %s 配置 #%d 连续失败已熔断，暂时改用链上其它配置: %v",
+					r.taskID, selection.profileID, cause)
+			}
+		},
+		noteOK: func(selection taskLLMSelection) {
+			if r.s.llmHealth == nil || selection.profileID <= 0 {
+				return
+			}
+			r.s.llmHealth.Pass(selection.profileID)
+		},
 	}
 }
 
@@ -252,6 +326,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
+			if callErr != nil {
+				attemptFailed(selection, callErr, hooks)
+			}
 			if callErr != nil && ctx.Err() == nil &&
 				attempt < retries && isRetryableStreamError(callErr) {
 				backoff := backoffOf(attempt)
@@ -265,6 +342,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			break
 		}
 		if callErr == nil {
+			if hooks.noteOK != nil {
+				hooks.noteOK(selection)
+			}
 			return msg, sr, usage, nil
 		}
 		// profileID=0: 显式链已被清空;非额度错误:透传。二者都不改任务 failover 状态。
@@ -283,6 +363,20 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		}
 		// 没有任何输出交付给调用方,换下一个 profile 重放同一逻辑请求是安全的。
 	}
+}
+
+// attemptFailed feeds one failed ATTEMPT (not one logical call) to the breaker.
+// Counting per attempt matters: the same-provider retry policy is up to 6 attempts
+// x 15s, so counting per logical call needs ~3 calls (≈4.5 min of a dead upstream)
+// before the profile cools and the chain moves on. Per-attempt counting trips within
+// the first call (~30s) while still letting the current call finish its retries —
+// recording does not abort the retry loop, it only decides what the NEXT call uses.
+// Quota exhaustion is excluded: that path advances the chain via exhaust().
+func attemptFailed(selection taskLLMSelection, cause error, hooks taskLLMStreamHooks) {
+	if hooks.noteFail == nil || cause == nil || isQuotaExhaustedError(cause) {
+		return
+	}
+	hooks.noteFail(selection, cause)
 }
 
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
@@ -326,6 +420,10 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						return
 					}
 				}
+				// 记账必须在这里——「重试分支」之前。可重试的尝试走 continue 回到循环顶部，
+				// 放在分支之后就只有最后一次失败会被记账，等于退回「每个逻辑调用记一次」：
+				// 一次调用要跑满 6×15s 才够 3 次熔断阈值，上游整体挂掉时要等约 4.5 分钟才切换。
+				attemptFailed(selection, streamErr, hooks)
 				if streamErr != nil && !committed && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
 					backoff := backoffOf(attempt)
@@ -339,6 +437,9 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				break
 			}
 			if streamErr == nil {
+				if hooks.noteOK != nil {
+					hooks.noteOK(selection)
+				}
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
@@ -442,16 +543,20 @@ func isRetryableStreamError(err error) bool {
 		return false
 	}
 	s := strings.ToLower(err.Error())
+	// 尺寸/上下文类必须先判：网关（new_api）把这些失败也包成 type=bad_response_status_code，
+	// 于是下面那条「网关信封 → 可重试」会把它一起吃掉——实测 2026-11-01 整夜 11 次 413 各
+	// 白烧 4 次完全相同的重放，而这条规则本来是要把它交给 reactive 压缩兜底的。
+	// 顺序即语义：具体状态码优先于笼统的信封启发式。
+	if strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
+		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
+		strings.Contains(s, "status 413") {
+		return false
+	}
 	// 网关把上游通道的失败包装成 4xx 返回（new_api 的 bad_response_status_code /
 	// get_channel_failed），和真正的「模型不存在」确定性 404 不是一回事：同一请求
 	// 稍后重放就能成，所以交给同 provider 重试，别让它终结整轮规划。
 	if gatewayEnvelopeErr.MatchString(s) {
 		return true
-	}
-	if strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
-		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
-		strings.Contains(s, "status 413") {
-		return false
 	}
 	for _, code := range []string{"status 400", "status 401", "status 403", "status 404", "status 422"} {
 		if strings.Contains(s, code) {

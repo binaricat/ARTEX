@@ -146,11 +146,17 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	st.LastError = errMsg
 	st.LastAt = time.Now()
 	softTrip := r.tripAfter()
-	if hard || (softTrip > 0 && st.Fails >= softTrip) {
+	switch {
+	case hard || (softTrip > 0 && st.Fails >= softTrip):
 		st.Trips++
 		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
+	case st.Open():
+		// 已在冷却窗口内又失败一次：把窗口从「这次失败」起重算。否则窗口会在那个仍在重试
+		// 的调用还没结束时到期（首档冷却 1 分钟，而一次调用跑满重试要 1.5~2.5 分钟），
+		// 于是下一个逻辑调用又会挑到这个刚刚证明不可用的后端，白等一轮才真正切走。
+		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
 	}
 	snap := *st
 	persist := r.persist

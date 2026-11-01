@@ -16,6 +16,10 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// ledgerWriteTimeout 是单条 LLM 记录落库的等待上限。取值只需覆盖正常写入（实测
+// 毫秒级），同时短到让维护期的锁不至于拖慢任务。
+const ledgerWriteTimeout = 3 * time.Second
+
 type taskIDContextKey struct{}
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
@@ -317,7 +321,13 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		RawResponse: capt.RawResponse(),
 	}
 
-	if err := r.pg.InsertLLMRecord(rec); err != nil {
+	// 审计写库是 best-effort，但不能拖住模型调用：record() 在 Stream/Complete 的
+	// 返回路径上同步执行（见调用点），llm_records 一旦被锁——维护期的 VACUUM FULL、
+	// DDL，或库本身变慢——不设上限就会让每次调用一起卡住。这里给一个上限，超时
+	// 就丢掉这一条（对账本而言可接受），保证运行链路不被审计表牵连。
+	wctx, cancel := context.WithTimeout(context.Background(), ledgerWriteTimeout)
+	defer cancel()
+	if err := r.pg.InsertLLMRecordCtx(wctx, rec); err != nil {
 		log.Printf("[llmrec] insert: %v", err)
 	}
 }
