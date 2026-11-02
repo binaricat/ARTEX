@@ -106,6 +106,10 @@ type ToolSet struct {
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
 	notify func()
+	// scopeChanged, if set, is invoked after add_task_scope widened the task's
+	// authorization scope (授权门缓存失效入口, server 侧接 Invalidate+Refresh)。
+	// nil = no propagation (tests, non-engine constructions).
+	scopeChanged func()
 	// notifyFinding, if set, wakes the task's planner when this run reports a finding,
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
@@ -241,6 +245,11 @@ func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() 
 
 // SetEnrich wires the async enrichment engine (DNS/HTTP auto-completion).
 func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
+
+// SetScopeChange registers the authorization-gate invalidation hook: fired
+// right after add_task_scope widened the task's scope so enforcement caches
+// refresh immediately instead of waiting out their TTL.
+func (t *ToolSet) SetScopeChange(fn func()) { t.scopeChanged = fn }
 
 // SetOwnerNode sets the exploration node that writes anchor to (worker: its
 // intent node; planner/main: the begin root). Assets created/referenced while

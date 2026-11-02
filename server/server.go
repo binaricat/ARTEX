@@ -258,6 +258,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	return s
 }
 
+// scopeGateRefresh 是授权门强制集合的周期兜底刷新间隔。范围编辑路径有即时
+// Invalidate，这里只兜「任务新建/终态转换/外部改库」这类没走编辑入口的变更。
+const scopeGateRefresh = 60 * time.Second
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -290,6 +294,21 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.Run(s.ctx, t)
 		}
 	}
+	// 授权门：按恢复的任务列表装上代理强制集合，并用 60s 周期兜底覆盖
+	// 「任务新建/转终态/编辑范围」之外的变更路径（编辑路径另有即时 Invalidate）。
+	s.m.RefreshScopeGate(s.ctx, m.List())
+	go func() {
+		t := time.NewTicker(scopeGateRefresh)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-t.C:
+				s.m.RefreshScopeGate(s.ctx, m.List())
+			}
+		}
+	}()
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
@@ -752,6 +771,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	s.registerFindingTraffic(mux)
+	s.registerScopeGate(mux) // 授权门：任务范围强制的读写端点
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
@@ -1422,6 +1442,8 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	ScopeEnforced       bool     `json:"scope_enforced"`            // 授权门:true=强制任务范围(未声明主机的出站请求被拒)。默认 false 保持既有行为。
+	AuthorizationBasis   string   `json:"authorization_basis"`       // 授权依据引用(工单号/合同/书面同意),仅声明与审计。
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1473,6 +1495,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
+		ScopeEnforced: req.ScopeEnforced, AuthorizationBasis: strings.TrimSpace(req.AuthorizationBasis),
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1487,6 +1510,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	if req.ScopeEnforced {
+		log.Printf("[scope-gate] 任务 #%s 启用范围强制（授权依据: %s）", t.ID, req.AuthorizationBasis)
+		s.m.RefreshScopeGate(s.ctx, s.m.List())
+	}
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)

@@ -400,6 +400,10 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
 			}
 			out := map[string]any{"added": added}
+			// 授权门：范围刚被扩大，让强制点的缓存立刻失效（30s TTL 只是兜底）。
+			if len(added) > 0 && t.scopeChanged != nil {
+				t.scopeChanged()
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

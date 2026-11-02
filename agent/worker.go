@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"net"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -57,12 +59,14 @@ type Worker struct {
 	model           string
 	workDir         string
 	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	proxyCACert     string                                // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	webSearch       WebSearchOpts                         // web_search tool backend selection (off by default)
+	scopeChange     func()                                // authorization-gate invalidation hook (add_task_scope)
+	scopeGate       func() ([]string, []*net.IPNet, bool) // authorization scope for Bash/WebFetch best-effort check
+	tx              *transcript.Store                     // raw LLM conversation persistence (nil = off)
+	window          int                                   // context window in tokens (for compaction)
+	windowFn        func() int                            // optional dynamic task-chain minimum
+	maxTurns        int                                   // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -190,6 +194,14 @@ func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = ad
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
+
+// SetScopeChange wires the authorization-gate invalidation callback into every
+// ToolSet this worker builds (add_task_scope fires it after widening scope).
+func (w *Worker) SetScopeChange(fn func()) { w.scopeChange = fn }
+
+// SetScopeGate installs the per-run authorization resolver for the Bash/WebFetch
+// best-effort layer: returns (domains, cidrs, enforced). nil/unenforced disables it.
+func (w *Worker) SetScopeGate(fn func() ([]string, []*net.IPNet, bool)) { w.scopeGate = fn }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
@@ -370,6 +382,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetScopeChange(w.scopeChange)   // add_task_scope 扩大范围后立刻刷新授权门缓存
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -468,9 +481,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
 	}
-	// 重复调用熔断（见 breaker.go）：包在最外层，即便无 guard 也生效；
+	// 授权门（scopehook.go）：Bash/WebFetch 的范围外主机先于一切拦截——安全优先。
+	// 未启用（scopeGate 为 nil 或 enforced=false）时完全透传，零影响。
+	// 重复调用熔断（见 breaker.go）：包在门内层，即便无 guard 也生效；
 	// typed-nil guard: only set when concrete (avoids harness panic)。
-	opts.Hooks = NewRepetitionBreakerHooks(hooks, fmt.Sprintf("worker %s intent #%d", name, intent.ID))
+	var runHooks harness.HookRunner = NewRepetitionBreakerHooks(hooks, fmt.Sprintf("worker %s intent #%d", name, intent.ID))
+	if w.scopeGate != nil {
+		runHooks = NewScopeGateHooks(runHooks, w.scopeGate, fmt.Sprintf("worker %s intent #%d", name, intent.ID))
+	}
+	opts.Hooks = runHooks
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)

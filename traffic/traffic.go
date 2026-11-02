@@ -126,6 +126,10 @@ type Traffic struct {
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
 	pass sync.Map // hostname(string) -> struct{}
+	// gate 是授权门判断函数（nil = 未启用）。返回 (allowed, taskIDs)：allowed=false
+	// 时请求在 Requestheaders 阶段被直接拒绝（403 + 审计），不转发上游。taskIDs
+	// 是声明了该 host 的强制任务，仅用于拒绝信息与审计。
+	gate atomic.Pointer[func(host string) (bool, []int64)]
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -209,6 +213,19 @@ func (t *Traffic) ProxyAddr() string {
 	return "http://" + t.addr
 }
 
+// SetScopeGate installs the authorization gate. check receives the request's
+// target host (bare hostname, port stripped) and reports whether any scope-
+// enforced task has declared it. Passing nil disables the gate (fail-open),
+// matching installations that never opted in. The check must be cheap: it runs
+// on every request.
+func (t *Traffic) SetScopeGate(check func(host string) (bool, []int64)) {
+	if check == nil {
+		t.gate.Store(nil)
+		return
+	}
+	t.gate.Store(&check)
+}
+
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
@@ -271,6 +288,38 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+// Requestheaders 是授权门的强制点：在请求头读完、尚未连上游时决定放行或拒绝。
+// 拒绝 = 直接写一个 403 响应（go-mitmproxy 见 f.Response 非空即短路，不再转发）。
+// 语义（见 docs/授权与范围.md）：任一强制任务声明了该 host 才放行；强制任务
+// 集合为空 = 门未参与（放行）。这是保守并集——进程内多个强制任务时按并集放行，
+// 已知精度损失记录在文档里。
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	checkPtr := s.t.gate.Load()
+	if checkPtr == nil {
+		return
+	}
+	if f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	host := hostOnly(f.Request.URL.Host)
+	if host == "" {
+		return
+	}
+	check := *checkPtr
+	allowed, taskIDs := check(host)
+	if allowed {
+		return
+	}
+	body := "blocked by scope gate: host not declared by any enforced task"
+	f.Response = &mproxy.Response{
+		StatusCode: 403,
+		Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+		Body:       []byte(body),
+	}
+	f.Response.Header.Set("X-Artex-Scope-Gate", "denied")
+	log.Printf("[traffic][scope-gate] 拒绝未声明主机 %s（强制任务 %v）", host, taskIDs)
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

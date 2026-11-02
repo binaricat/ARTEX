@@ -42,6 +42,27 @@
 ```
 
 对照：改动前同样的「网关 500 No available channel」会让任务在同一模型上钉死 30 分钟以上，而链上还有 2 个 ready 配置从未被使用。
+
+### 授权门：任务范围强制（2026-11-02）
+
+#### 新增的功能
+
+- **两层范围强制**：任务可声明授权范围（复用 task_scope 表）与授权依据（authorization_basis，工单/合同引用），`scope_enforced=true` 时未声明主机的出站请求被拦截：
+  - **代理层（主闸门）**：记录代理在 Requestheaders 阶段直接 403 未声明主机（`X-Artex-Scope-Gate: denied`），不连上游。多强制任务按保守并集放行（worker 共享进程级代理，无法按连接归属任务；精度损失见文档）。
+  - **Bash/WebFetch 层（best-effort）**：从命令文本提取域名/IPv4 字面量，范围外主机在工具调用前被拒并回纠偏说明。覆盖 `--noproxy`/ssh/nc 等非代理通道；已知漏拦面（变量拼接、IPv6、跳板中转）在 docs/授权与范围.md 明示。
+- **API**：`GET/PUT /api/tasks/{id}/scope-gate`；任务创建接收 `scope_enforced` + `authorization_basis`。默认 false，存量任务与旧客户端行为不变。
+- **缓存与失效**：范围按任务缓存 30s，强制集合 60s 兜底；`add_task_scope` 与门状态编辑即时失效；数据库故障 fail-closed。
+- **匹配语义**（scopegate 包）：域名=相等或后缀（`example.com` 覆盖 `a.example.com`，不误伤 `notexample.com`）；IP/CIDR=网段包含；company 展开为名下资产域与网段。
+
+#### 测试
+
+- scopegate 匹配 4 用例；代理门端到端 2 用例（403+拒绝头 / 放行无头）；db 层 4 用例（加载/缓存/失效、fail-closed、默认不强制、TTL）；Bash 层 3 用例（提取、拦截/放行、未启用透传）。
+- 修复过程中发现并修正：`task_scope.net` 是 CIDR 类型，`COALESCE(net,'')` 直接报类型错误导致门加载整体 fail-closed（测试抓住）。
+
+#### 语义边界
+
+- 这道门保护的是「任务只打声明的目标」。它不判断目标本身的合法性（授权真伪由 authorization_basis 的引用承载，人工核验）；默认关闭，需显式启用。
+
 ### 故障转移与审计写库加固（2026-11-01 下午）
 
 #### 修复的问题

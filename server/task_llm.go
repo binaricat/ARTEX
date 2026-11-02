@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"net"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -688,6 +689,15 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+	// 授权门：add_task_scope 扩大范围后立即失效缓存并重建代理强制集合。
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		wk.SetScopeChange(func() { s.taskScopeInvalidated(id) })
+		// Bash/WebFetch 层的 best-effort 检查也用同一份缓存。
+		wk.SetScopeGate(func() ([]string, []*net.IPNet, bool) {
+			set, enforced, _ := s.m.ScopeGate().Get(context.Background(), id)
+			return set.Domains, set.Nets, enforced
+		})
+	}
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
