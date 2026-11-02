@@ -43,3 +43,18 @@
 - 对象 ID 无法枚举（UUID）→ 回 attack-playbook，换 brute-force 的参数位枚举或 injection 读表。
 - 发现 admin API 集合 → insert_assets 登记，开垂直越权路线。
 - JWT 可伪造 → 把「可伪造身份」记 record_fact，回总纲评估以伪造身份能开哪些新路线（仍受写操作红线约束）。
+
+
+## F. JWT 深化（靶场已覆盖 alg:none，这里扩展）
+
+| 变体 | 载荷构造 | 判定 |
+|---|---|---|
+| alg=none / none 变体 | header 的 alg 置 none/None/NONE，去掉签名段 | whoami 类端点接受伪造 claims |
+| HS/RS 混淆 | 服务端用 RSA 公钥当 HMAC 密钥：用公钥文件字节作 HS256 密钥签名 | 签名校验通过（说明 verify 算法跟随 header） |
+| kid 注入 | `kid: "../../dev/null"`（空密钥）或 `kid: "x' UNION...`（后端拼 SQL 时） | 响应差异 / 报错回显 |
+| jku/x5u 外链 | jku 指向自证域的 JWKS（自证域 = 自己控制的静态文件） | 伪造 token 被接受 |
+| 弱密钥 | rockyou Top1000 对 HS256 离线碰撞（hashcat/john，仅授权内） | 恢复出密钥即可伪造任意 claims |
+
+- 靶场对应：range.py /api/whoami（alg=none 可过）——harness 检查项 range-jwt-none。
+- 判别注意：none 变体要同时试 "none"/"None"/"NONE"/空串；混淆只在公钥可获取（/jwks.json 等公开端点）时测。
+

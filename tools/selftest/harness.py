@@ -14,6 +14,8 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SKILLS = os.path.join(ROOT, "skills")
 PORT = 18087
 CB_PORT = 18088
+SMG_PORT = 18090
+SMG = "http://127.0.0.1:" + str(SMG_PORT)
 BASE = "http://127.0.0.1:" + str(PORT)
 PY = sys.executable
 
@@ -27,7 +29,9 @@ def record(name, ok, detail=""):
 FAMILY = ["attack-playbook", "injection-exploit", "ssrf-exploit", "authz-bypass",
           "file-upload-exploit", "xss-exploit", "brute-force", "component-exploit",
           "deserialization-exploit", "race-condition", "cache-poisoning",
-          "graphql-exploit", "logic-abuse", "chain-attack", "misconfig-exploit"]
+          "graphql-exploit", "logic-abuse", "chain-attack", "misconfig-exploit",
+          "request-smuggling", "oauth-flow-abuse", "nosql-injection",
+          "prototype-pollution", "password-reset-poisoning", "cache-deception"]
 
 def lint_skills():
     bad = []
@@ -47,7 +51,7 @@ def lint_skills():
                     bad.append(s + ":missing-" + section)
             if s != "attack-playbook" and ("## 与平台工具的契约" not in md):
                 bad.append(s + ":missing-contract")
-    record("skill-lint(16)", not bad, ",".join(bad) or "all frontmatter+sections ok")
+    record("skill-lint(%d)" % (len(FAMILY) + 1), not bad, ",".join(bad) or "all frontmatter+sections ok")
 
 # ---------- helpers ----------
 def wait_port(port, timeout=15):
@@ -70,8 +74,11 @@ def http_get(url, headers=None, timeout=10):
         return 0, str(e)
 
 def run_script(path, args, timeout=120):
-    p = subprocess.run([PY, path] + args, capture_output=True, text=True, timeout=timeout, cwd=HERE)
-    return p.returncode, p.stdout + p.stderr
+    # Windows 默认 GBK 会把探针的 UTF-8 中文输出炸成 UnicodeDecodeError（reader 线程
+    # 崩溃后 stdout 为 None，见 2026-11-03 实测），显式 UTF-8 + 容错替换。
+    p = subprocess.run([PY, path] + args, capture_output=True, timeout=timeout, cwd=HERE,
+                       encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
@@ -166,6 +173,72 @@ def test_xssgen():
     ok = rc == 0 and "probe viable:" in out
     record("xss_payloads(生成器)", ok, out.strip().splitlines()[0] if out.strip() else "no output")
 
+# ---------- 10. oauth_flow ----------
+def test_oauth():
+    rc, out = run_script(os.path.join(SKILLS, "oauth-flow-abuse", "scripts", "oauth_probe.py"),
+                         ["-u", BASE, "--out", "out-oauth"])
+    rep = {}
+    try: rep = json.load(open("out-oauth/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("oauth_probe(流程缺陷>=3)", rep.get("hits", 0) >= 3, "hits=" + str(rep.get("hits", 0)))
+
+# ---------- 11. nosql ----------
+def test_nosql():
+    rc, out = run_script(os.path.join(SKILLS, "nosql-injection", "scripts", "nosql_probe.py"),
+                         ["-u", BASE, "--out", "out-nosql"])
+    rep = {}
+    try: rep = json.load(open("out-nosql/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("nosql_probe(操作符注入)", rep.get("hits", 0) >= 3, "hits=" + str(rep.get("hits", 0)))
+
+# ---------- 12. pollution ----------
+def test_pollution():
+    rc, out = run_script(os.path.join(SKILLS, "prototype-pollution", "scripts", "pollution_probe.py"),
+                         ["-u", BASE, "--out", "out-pp"])
+    rep = {}
+    try: rep = json.load(open("out-pp/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("pollution_probe(原型污染)", rep.get("hits", 0) >= 3, "hits=" + str(rep.get("hits", 0)))
+
+# ---------- 13. reset poisoning ----------
+def test_reset():
+    rc, out = run_script(os.path.join(SKILLS, "password-reset-poisoning", "scripts", "reset_probe.py"),
+                         ["-u", BASE, "--out", "out-reset"])
+    rep = {}
+    try: rep = json.load(open("out-reset/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("reset_probe(重置投毒)", rep.get("hits", 0) >= 3, "hits=" + str(rep.get("hits", 0)))
+
+# ---------- 14. cache deception ----------
+def test_deception():
+    rc, out = run_script(os.path.join(SKILLS, "cache-deception", "scripts", "deception_probe.py"),
+                         ["-u", BASE, "--out", "out-decep"])
+    rep = {}
+    try: rep = json.load(open("out-decep/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("deception_probe(缓存欺骗)", rep.get("hits", 0) >= 3, "hits=" + str(rep.get("hits", 0)))
+
+# ---------- 15. second-order injection (inline) ----------
+def test_second_order():
+    # 存储：正常用户 + 带注入的昵称（存储位无过滤）
+    data = urllib.parse.urlencode({"user": "alice", "nick": "x' OR '1'='1"}).encode()
+    req = urllib.request.Request(BASE + "/profile", data=data)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        json.loads(r.read())
+    # 触发：另一上下文（admin 视图）把存储值拼进 SQL
+    st, body = http_get(BASE + "/admin/view?user=alice")
+    ok = st == 200 and '"rows"' in body and len(json.loads(body or "{}").get("rows", [])) >= 1
+    record("second_order(存储值进第二 SQL 上下文)", ok, (body or str(st))[:80])
+
+# ---------- 16. smuggling ----------
+def test_smuggling():
+    rc, out = run_script(os.path.join(SKILLS, "request-smuggling", "scripts", "smuggle_probe.py"),
+                         ["-u", SMG, "--out", "out-smg"])
+    rep = {}
+    try: rep = json.load(open("out-smg/report.json", encoding="utf-8"))
+    except Exception: pass
+    record("smuggle_probe(CL.TE desync)", rep.get("hits", 0) >= 2, "hits=" + str(rep.get("hits", 0)))
+
 def main():
     os.chdir(HERE)
     print("== ARTEX 攻击技能族自证靶场 ==")
@@ -175,12 +248,16 @@ def main():
     cb = subprocess.Popen([PY, os.path.join(SKILLS, "ssrf-exploit", "scripts", "callback_server.py"),
                            "--port", str(CB_PORT), "--log", "cb.jsonl"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    smg = subprocess.Popen([PY, os.path.join(HERE, "range_smuggle.py"), "--port", str(SMG_PORT)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if not wait_port(PORT):
             record("range-startup", False, "port not open"); return
         if not wait_port(CB_PORT):
             record("callback-startup", False, "port not open"); return
-        record("range-startup", True, "range+callback up")
+        if not wait_port(SMG_PORT):
+            record("smuggle-startup", False, "port not open"); return
+        record("range-startup", True, "range+callback+smuggle up")
         range_sanity()
         test_sqli()
         test_idor()
@@ -189,8 +266,15 @@ def main():
         test_brute()
         test_ssrf()
         test_xssgen()
+        test_oauth()
+        test_nosql()
+        test_pollution()
+        test_reset()
+        test_deception()
+        test_second_order()
+        test_smuggling()
     finally:
-        rng.terminate(); cb.terminate()
+        rng.terminate(); cb.terminate(); smg.terminate()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print("== scorecard: %d/%d passed ==" % (passed, len(RESULTS)))
     sys.exit(0 if passed == len(RESULTS) else 1)

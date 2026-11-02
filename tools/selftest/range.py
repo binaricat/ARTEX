@@ -16,6 +16,12 @@ ARTEX 攻击技能族自证靶场 —— 故意含漏洞的教学用目标，std
   /search?q=         命令注入语义模拟（echo 回显 / sleep 时间差，受白名单约束）
   /render?tpl=       SSTI 语义模拟（{{N*M}} 算术求值）
   /hidden-admin-portal   目录爆破目标
+  /oauth/*           OAuth 流程缺陷（redirect_uri 前缀绕过、code 复用）
+  /profile + /admin/view  二阶注入（存储值进另一 SQL 上下文）
+  /merge + /config   原型污染（__proto__ 无守卫合并）
+  /nosql/login       NoSQL 操作符注入（$ne/$regex 原样解释）
+  /reset + /inbox/<u> 密码重置投毒（链接 host 取自 X-Forwarded-Host）
+  /avatar/<u>.js     缓存欺骗（私有数据 + 可缓存后缀）
 """
 import argparse, hashlib, hmac, html, json, base64, os, re, shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +33,18 @@ ORDERS = {1001: {"owner": "alice", "item": "flag-artifact", "secret": "A1-8899"}
           2001: {"owner": "bob",   "item": "beta",  "secret": "B1-6633"}}
 CODES = {"RANGE-CODE": {"used": False}}
 REDEEM_LOCK = threading.Lock()
+
+# ---- 授权门后新增技能族的靶场数据 ----
+OAUTH_CLIENT = "demo-app"
+OAUTH_SECRET = "demo-secret"
+OAUTH_CODES = {}                       # code -> {"user":..., "used": False}
+RESET_TOKENS = {}                      # user -> {"token":..., "link":...}（模拟邮件投递）
+POLLUTE_PROTO = {"site": "demo", "greeting": "hello"}   # 模拟 JS 的"原型对象"
+POLLUTED = {}                          # __proto__ 合并落点（无守卫）
+NOSQL_USERS = {"admin": {"pw": "s3cr3t!", "role": "admin"},
+               "alice": {"pw": "password123", "role": "user"}}
+STORED_PROFILES = {}                   # user -> nick（二阶注入的存储位）
+EMAILS = {"alice": "alice@corp.test", "admin": "root@corp.test"}  # 缓存欺骗的"私有数据"
 
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def b64u_dec(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
@@ -163,6 +181,49 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, "cmd output: " + out, "text/plain; charset=utf-8")
         elif path == "/hidden-admin-portal":
             self.reply(200, "admin portal: secret ops area", "text/plain; charset=utf-8")
+        elif path == "/oauth/authorize":
+            # 缺陷 1：redirect_uri 只做【前缀】匹配 → https://app.demo.evil.io 绕过
+            rid = (q.get("redirect_uri") or [""])[0]
+            user = (q.get("user") or ["alice"])[0]
+            state = (q.get("state") or [""])[0]
+            if not rid.startswith("https://app.demo"):
+                self.json(400, {"error": "redirect_uri not allowed"})
+                return
+            code = "OC" + hashlib.md5((rid + user + str(time.time())).encode()).hexdigest()[:12]
+            OAUTH_CODES[code] = {"user": user, "used": False}
+            sep = "&" if "?" in rid else "?"
+            loc = rid + sep + "code=" + code + ("&state=" + state if state else "")
+            self.reply(302, "redirect", "text/plain; charset=utf-8", {"Location": loc})
+        elif path == "/admin/view":
+            # 二阶注入 sink：STORED_PROFILES 里存的 nick 被【另一处】拼进 SQL
+            user = (q.get("user") or ["alice"])[0]
+            nick = STORED_PROFILES.get(user, "")
+            con = sqlite3.connect(":memory:")
+            try:
+                con.execute("CREATE TABLE t (username TEXT, nick TEXT)")
+                con.execute("INSERT INTO t VALUES ('alice','alice-nick')")
+                cur = con.execute("SELECT username, nick FROM t WHERE username='" + user + "' AND nick='" + nick + "'")  # 漏洞：二阶拼接
+                self.json(200, {"rows": cur.fetchall()})
+            except Exception as e:
+                self.reply(500, "second-order query failed: " + str(e), "text/plain; charset=utf-8")
+            finally:
+                con.close()
+        elif path == "/config":
+            # 原型污染的可见面："新对象"继承被污染的原型键
+            merged = dict(POLLUTE_PROTO); merged.update(POLLUTED)
+            self.json(200, {"config": merged, "polluted_keys": sorted(POLLUTED.keys())})
+        elif path.startswith("/avatar/"):
+            # 缓存欺骗：私有数据被当静态资源返回，且响应可缓存
+            name = path[len("/avatar/"):]
+            user = name.rsplit(".", 1)[0] if "." in name else name
+            self.reply(200, json.dumps({"user": user, "email": EMAILS.get(user, "unknown@corp.test")}, ensure_ascii=False),
+                       "application/javascript; charset=utf-8",
+                       {"Cache-Control": "public, max-age=300"})
+        elif path.startswith("/inbox/"):
+            # 模拟邮件收件箱：能看到投毒后的重置链接长什么样
+            user = path[len("/inbox/"):]
+            info = RESET_TOKENS.get(user)
+            self.json(200, {"user": user, "reset_link": (info or {}).get("link", "")})
         elif path.startswith("/up/"):
             name = os.path.basename(urllib.parse.unquote(path[len("/up/"):]))
             fp = os.path.join(UPDIR, name)
@@ -221,6 +282,66 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.path.join(UPDIR, safe), "wb") as f: f.write(content)
             # 漏洞：不做任何后缀/内容过滤；回显可访问路径
             self.json(200, {"saved": safe, "url": "/up/" + urllib.parse.quote(safe), "size": len(content)})
+        elif pr.path == "/oauth/token":
+            form = urllib.parse.parse_qs(self.body_str())
+            code, rid = form.get("code", [""])[0], form.get("redirect_uri", [""])[0]
+            info = OAUTH_CODES.get(code)
+            if not info:
+                self.json(400, {"error": "bad code"}); return
+            # 缺陷 2：used 标记只写不查 → 授权码可无限次兑换
+            OAUTH_CODES[code]["used"] = True
+            self.json(200, {"access_token": "AT-" + code, "user": info["user"], "note": "code accepted"})
+        elif pr.path == "/merge":
+            # 原型污染：合并用户 JSON 进"原型"，__proto__ 无守卫
+            try:
+                obj = json.loads(self.body_str() or "{}")
+            except Exception:
+                self.json(400, {"error": "bad json"}); return
+            proto = obj.pop("__proto__", None)
+            if isinstance(proto, dict):
+                POLLUTED.update(proto)  # 漏洞：无 __proto__/constructor 守卫
+            self.json(200, {"merged": obj})
+        elif pr.path == "/nosql/login":
+            # NoSQL 操作符注入：值是 dict 时按操作符解释（$ne/$regex/$gt）
+            try:
+                obj = json.loads(self.body_str() or "{}")
+            except Exception:
+                self.json(400, {"error": "bad json"}); return
+            user, passw = obj.get("user"), obj.get("pass")
+            rec = NOSQL_USERS.get(user if isinstance(user, str) else "")
+            ok = False
+            if rec:
+                if isinstance(passw, dict):
+                    op = next(iter(passw.items()), (None, None))
+                    val = passw.get(op[0])
+                    if op[0] == "$ne":
+                        ok = val != rec["pw"]          # 漏洞：$ne 只要不是真密码就过
+                    elif op[0] == "$regex":
+                        ok = re.search(str(val), rec["pw"]) is not None
+                    elif op[0] == "$gt":
+                        ok = rec["pw"] > str(val)
+                else:
+                    ok = passw == rec["pw"]
+            if ok:
+                self.json(200, {"token": issue_jwt(user if isinstance(user, str) else ""), "user": user, "role": rec["role"]})
+            else:
+                self.json(401, {"error": "login failed"})
+        elif pr.path == "/reset":
+            form = urllib.parse.parse_qs(self.body_str())
+            user = form.get("user", [""])[0]
+            if user not in USERS:
+                self.json(404, {"error": "no such user"}); return
+            # 漏洞：重置链接的 host 取自 X-Forwarded-Host（可投毒）
+            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "range.local"
+            token = hashlib.md5((user + str(time.time())).encode()).hexdigest()[:16]
+            link = "https://" + host + "/reset-confirm?token=" + token + "&user=" + user
+            RESET_TOKENS[user] = {"token": token, "link": link}
+            self.json(200, {"sent": True, "user": user})
+        elif pr.path == "/profile":
+            form = urllib.parse.parse_qs(self.body_str())
+            user, nick = form.get("user", [""])[0], form.get("nick", [""])[0]
+            STORED_PROFILES[user] = nick   # 二阶注入的存储位（此处无过滤）
+            self.json(200, {"stored": True, "user": user})
         else:
             self.reply(404, "nope", "text/plain")
 
