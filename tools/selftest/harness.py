@@ -16,6 +16,8 @@ PORT = 18087
 CB_PORT = 18088
 SMG_PORT = 18090
 SMG = "http://127.0.0.1:" + str(SMG_PORT)
+WS_PORT = 18093
+WS = "ws://127.0.0.1:" + str(WS_PORT)
 BASE = "http://127.0.0.1:" + str(PORT)
 PY = sys.executable
 
@@ -31,7 +33,8 @@ FAMILY = ["attack-playbook", "injection-exploit", "ssrf-exploit", "authz-bypass"
           "deserialization-exploit", "race-condition", "cache-poisoning",
           "graphql-exploit", "logic-abuse", "chain-attack", "misconfig-exploit",
           "request-smuggling", "oauth-flow-abuse", "nosql-injection",
-          "prototype-pollution", "password-reset-poisoning", "cache-deception"]
+          "prototype-pollution", "password-reset-poisoning", "cache-deception",
+          "websocket-abuse"]
 
 def lint_skills():
     bad = []
@@ -230,7 +233,21 @@ def test_second_order():
     ok = st == 200 and '"rows"' in body and len(json.loads(body or "{}").get("rows", [])) >= 1
     record("second_order(存储值进第二 SQL 上下文)", ok, (body or str(st))[:80])
 
-# ---------- 16. smuggling ----------
+# ---------- 16. websocket abuse ----------
+def test_websocket():
+    rc, out = run_script(os.path.join(SKILLS, "websocket-abuse", "scripts", "ws_probe.py"),
+                         ["-u", WS, "--out", "out-ws"])
+    rep = {}
+    try: rep = json.load(open("out-ws/report.json", encoding="utf-8"))
+    except Exception: pass
+    findings = rep.get("findings", [])
+    hits = rep.get("hits", 0)
+    # 要求：CSWSH + 消息层越权命中，且两条安全端基线也成立（判别非恒真）。
+    base_ok = sum(1 for f in findings if f.get("check", "").startswith("基线") and f.get("verdict") == "HIT") >= 2
+    record("ws_probe(CSWSH+消息层越权)", hits >= 4 and base_ok, "hits=%d baselines=%s" % (hits, base_ok))
+
+
+# ---------- 17. smuggling ----------
 def test_smuggling():
     rc, out = run_script(os.path.join(SKILLS, "request-smuggling", "scripts", "smuggle_probe.py"),
                          ["-u", SMG, "--out", "out-smg"])
@@ -250,6 +267,8 @@ def main():
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     smg = subprocess.Popen([PY, os.path.join(HERE, "range_smuggle.py"), "--port", str(SMG_PORT)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wsr = subprocess.Popen([PY, os.path.join(HERE, "range_ws.py"), "--port", str(WS_PORT)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if not wait_port(PORT):
             record("range-startup", False, "port not open"); return
@@ -257,7 +276,9 @@ def main():
             record("callback-startup", False, "port not open"); return
         if not wait_port(SMG_PORT):
             record("smuggle-startup", False, "port not open"); return
-        record("range-startup", True, "range+callback+smuggle up")
+        if not wait_port(WS_PORT):
+            record("ws-startup", False, "port not open"); return
+        record("range-startup", True, "range+callback+smuggle+ws up")
         range_sanity()
         test_sqli()
         test_idor()
@@ -273,8 +294,9 @@ def main():
         test_deception()
         test_second_order()
         test_smuggling()
+        test_websocket()
     finally:
-        rng.terminate(); cb.terminate(); smg.terminate()
+        rng.terminate(); cb.terminate(); smg.terminate(); wsr.terminate()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print("== scorecard: %d/%d passed ==" % (passed, len(RESULTS)))
     sys.exit(0 if passed == len(RESULTS) else 1)

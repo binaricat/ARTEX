@@ -34,6 +34,7 @@ var skillSignalRules = []struct {
 	{"nosql-injection", []string{"nosql", "mongo", "$ne", "$regex", "操作符"}},
 	{"password-reset-poisoning", []string{"重置链接", "密码重置", "x-forwarded-host"}},
 	{"cache-deception", []string{"缓存欺骗", ".js 后缀", "后缀欺骗"}},
+	{"websocket-abuse", []string{"websocket", "ws://", "wss://", "cswsh", "实时"}},
 	{"chain-attack", []string{"利用链", "串联", "组合利用"}},
 	{"brute-force", []string{"爆破", "弱口令", "字典"}},
 	{"api-recon", []string{"接口", "端点", "参数", "路由", "api"}},
