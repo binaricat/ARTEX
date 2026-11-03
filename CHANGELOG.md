@@ -43,6 +43,16 @@
 
 对照：改动前同样的「网关 500 No available channel」会让任务在同一模型上钉死 30 分钟以上，而链上还有 2 个 ready 配置从未被使用。
 
+
+### 技能族深化批次（2026-11-03，Phase 2+3）
+
+- **6 个新技术技能族**（每个含 SKILL.md 边界/方法论/契约 + stdlib 探针 + 靶场端点）：request-smuggling（CL.TE desync 独立前后端靶场）、oauth-flow-abuse（redirect_uri 前缀绕过/授权码复用/state 缺失）、nosql-injection（$ne/$regex/$gt + 标量基线）、prototype-pollution（__proto__ 无守卫合并 → /config 可见）、password-reset-poisoning（X-Forwarded-Host 投毒 → 模拟收件箱验证）、cache-deception（.js 后缀私有数据 + 可缓存 + 匿名可读）。
+- **记分卡 13 → 20 项全绿**：新增走私靶场（前后端解析不一致的真 desync）、6 探针检查、二阶注入内联检查（/profile 存储 → /admin/view 第二 SQL 上下文触发）。修 harness 的 GBK 解码崩溃（Windows 默认编码吃掉探针 UTF-8 输出 → 显式 utf-8+replace）。
+- **reference 扩展**：authz-bypass 增 JWT 深化表（none 变体/HS-RS 混淆/kid/jku/弱密钥）；injection-exploit 增二阶注入节。
+- **skillnudge 关键词**扩到新技能族（走私/oauth/原型污染/nosql/重置投毒/缓存欺骗）。
+- **planner v4**（DB 版本化提示词）：技能点名清单扩到 21 家族分组 + 新增「多技能协同：单意图单主技能，跨技能组合用 chain-attack 点名、后步挂 parent」段。
+- **worker/pentest 可见性**：6 新技能开放（24/21 家族），Skill 清单 8000 字符预算内降级为 name-only（不丢弃，设计内）。
+
 ### 授权门：任务范围强制（2026-11-02）
 
 #### 新增的功能
