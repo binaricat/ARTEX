@@ -1989,17 +1989,22 @@ func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass,
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
 }
 
-// FindDuplicateFinding reports whether the task already has a confirmed finding
-// with the same vulnclass and name (case-insensitive). Returns (dup, findingNodeID, err).
-// 重复上报是实测高频浪费：不同 worker 对同一问题各报一条，阅读侧去重成本高。
+// FindDuplicateFinding reports whether this exploration already has a confirmed
+// finding with the same vulnclass and name (case-insensitive). Returns
+// (dup, findingNodeID, err). 重复上报是实测高频浪费：不同 worker 对同一问题各报一条，
+// 阅读侧去重成本高。
+//
+// explorationID 必须是【探索 id】(ExplorationStore.ID() / tasks.exploration_id)，
+// 不是 task id —— 两者在本库里并不相等（实测 111→127、37→40、113→129），传 task id
+// 会让去重静默失效甚至误中别的任务。
 // 注意（2026-11-03 事故）：本文件 1900+ 行，追加用 pwsh Add-Content，不要用全量 write。
-func (s *ExplorationStore) FindDuplicateFinding(taskID int64, vulnclass, name string) (bool, string, error) {
+func (s *ExplorationStore) FindDuplicateFinding(explorationID int64, vulnclass, name string) (bool, string, error) {
 	rows, err := s.db.Query(`SELECT n.id
   FROM exploration_nodes n
  WHERE n.exploration_id = $1 AND n.kind = 'finding' AND n.state <> 'deleted'
    AND LOWER(COALESCE(n.payload->>'vulnclass','')) = LOWER($2)
    AND LOWER(COALESCE(n.payload->>'name','')) = LOWER($3)
- ORDER BY n.id LIMIT 1`, taskID, strings.TrimSpace(vulnclass), strings.TrimSpace(name))
+ ORDER BY n.id LIMIT 1`, explorationID, strings.TrimSpace(vulnclass), strings.TrimSpace(name))
 	if err != nil {
 		return false, "", err
 	}

@@ -1411,7 +1411,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		// 去重：同任务同 vulnclass+name 的确认漏洞已存在 → 拒绝重复上报并回既有 id。
 		// （重复上报是实测高频浪费：不同 worker 对同一问题各报一条。）
-		if dup, dupID, derr := t.ts.FindDuplicateFinding(t.taskID, a.VulnClass, a.Name); derr == nil && dup {
+		// 必须传探索 id（t.ts.ID()），不是 t.taskID —— 见 FindDuplicateFinding 的注释。
+		if dup, dupID, derr := t.ts.FindDuplicateFinding(t.ts.ID(), a.VulnClass, a.Name); derr == nil && dup {
 			return actool.Errorf(fmt.Sprintf("重复漏洞：本任务已有同 vulnclass+name 的确认漏洞（finding_id=%s）。请勿重复上报——补充证据用该记录的 follow-up/traffic 绑定，若确属新实例请让 name 可区分（如加路径/参数限定）。", dupID)), nil
 		}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
