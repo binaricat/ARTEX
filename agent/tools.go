@@ -1409,11 +1409,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
 		}
-		// 去重：同任务同 vulnclass+name 的确认漏洞已存在 → 拒绝重复上报并回既有 id。
-		// （重复上报是实测高频浪费：不同 worker 对同一问题各报一条。）
+		// 软去重：同探索里已有同 vulnclass+name 的确认漏洞时【照常落库】（一次调用 = 一条
+		// 发现是既有契约，两条既有测试钉着它；拒绝上报还会让模型漏报真漏洞），但在返回里
+		// 带上 duplicate_of 与提示：报告侧可据此归并，模型据此改用既有的那条补证据。
 		// 必须传探索 id（t.ts.ID()），不是 t.taskID —— 见 FindDuplicateFinding 的注释。
+		dupOf, dupSeen := "", false
 		if dup, dupID, derr := t.ts.FindDuplicateFinding(t.ts.ID(), a.VulnClass, a.Name); derr == nil && dup {
-			return actool.Errorf(fmt.Sprintf("重复漏洞：本任务已有同 vulnclass+name 的确认漏洞（finding_id=%s）。请勿重复上报——补充证据用该记录的 follow-up/traffic 绑定，若确属新实例请让 name 可区分（如加路径/参数限定）。", dupID)), nil
+			dupSeen, dupOf = true, dupID
 		}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
 		// stripTrafficParameters already removes them from the advertised schema, but
@@ -1469,7 +1471,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			DuplicateOf    string `json:"duplicate_of,omitempty"`
+			DuplicateNote  string `json:"duplicate_note,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", DuplicateOf: dupOf}
+		if dupSeen {
+			result.DuplicateNote = "本任务里已有同 vulnclass+name 的确认漏洞（duplicate_of 指向它）。这条也已保存，但通常你要做的是：补充证据到既有那条（follow-up/traffic 绑定）而不是新开一条；若确属另一个实例，请让 name 可区分（加路径/参数限定）。"
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"

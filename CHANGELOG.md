@@ -84,6 +84,22 @@
 - 浏览器类 MCP（自带浏览器内核）可访问任意地址，网关层无法代为拦截；如需强制，应在网络出口层做白名单。
 - Bash 层仍是 best-effort（命令文本提取主机名，变量拼接/IPv6/跳板中转不识别），主保证来自代理门。
 
+### 报告质量与遥测（2026-11-03）
+
+#### 新增的功能
+
+- **report_finding 支持复现步骤与修复建议**：新增可选字段 `repro_steps` / `fix_hint`，作为结构化块并入 evidence（`## 复现步骤` / `## 修复建议`）——不用改库结构，报告页与导出都直接能看到。没有复现步骤的报告等于不可复现，没有修复建议的报告对防守方不可行动。
+- **重复发现标记（软去重）**：`report_finding` 返回增加 `duplicate_of` / `duplicate_note`。同探索里已有同 vulnclass+name 的确认漏洞时，本条**仍照常落库**（一次调用 = 一条发现是既有契约，两条测试钉着它；拒绝上报还会让模型漏报真漏洞），但会带上既有那条的 id 与提示，让报告侧可归并、让模型改用既有那条补证据，而不是新开一条。
+- **按技术类发现率遥测**：skill-telemetry.sql 新增 Q9（技能 × 该技能任务里的 findings，找「加载了但没产出」的技能）、Q10（多技能任务的链完整率与产出密度）、Q11（新技能族采用追踪）。
+
+#### 修复的问题
+
+- **去重查错了列**：`FindDuplicateFinding` 按 `exploration_nodes.exploration_id` 过滤，调用点却传 task id——两者在本库并不相等（实测 111→127、37→40、113→129），导致去重静默失效、理论上还可能撞到别的任务。现在传探索 id，参数改名 `explorationID` 并在两端注明这个坑，测试同时钉住「传 task id 应当查不到」。
+
+#### 测试
+
+- `TestFindDuplicateFinding`（真库：同名判重、不同名/不同类不判重、task id 查不到）；`TestReportFindingAtomicContract` 等既有契约测试保持通过（软去重不破坏「一次调用一条发现」）。
+
 ### 技能族深化批次（2026-11-03，Phase 2+3）
 
 - **6 个新技术技能族**（每个含 SKILL.md 边界/方法论/契约 + stdlib 探针 + 靶场端点）：request-smuggling（CL.TE desync 独立前后端靶场）、oauth-flow-abuse（redirect_uri 前缀绕过/授权码复用/state 缺失）、nosql-injection（$ne/$regex/$gt + 标量基线）、prototype-pollution（__proto__ 无守卫合并 → /config 可见）、password-reset-poisoning（X-Forwarded-Host 投毒 → 模拟收件箱验证）、cache-deception（.js 后缀私有数据 + 可缓存 + 匿名可读）。
