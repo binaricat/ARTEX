@@ -16,6 +16,9 @@ import (
 // covers curl, GIT_SSL_CAINFO covers git, NODE_EXTRA_CA_CERTS covers node.
 // Empty proxy address → nil (direct, unchanged env).
 func (s *Server) scopeProxyEnv() []string {
+	if s == nil || s.m == nil {
+		return nil
+	}
 	addr := s.m.ProxyAddr()
 	if addr == "" {
 		return nil
@@ -70,6 +73,9 @@ func (s *Server) scopeProxyEnvForMCP(userEnv map[string]string) map[string]strin
 // env so the server's own egress stays inside the authorization gate (and gets
 // recorded). nil when no proxy is configured.
 func (s *Server) mcpEnvOverride() map[string]string {
+	if s == nil || s.m == nil {
+		return nil
+	}
 	proxy := s.scopeProxyEnv()
 	if len(proxy) == 0 {
 		return nil

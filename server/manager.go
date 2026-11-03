@@ -818,13 +818,19 @@ func (m *Manager) scopeChecker(ctx context.Context, tasks []*Task) scopeCheckerF
 
 // ScopeActive reports whether any running task currently enforces an authorization
 // scope. When false, egress paths behave exactly as before the gate existed.
-func (m *Manager) ScopeActive() bool { return m.scopeCheck.Load() != nil }
+// nil-receiver safe: the custom-tool executors are exercised in tests with a bare
+// &Server{} (no Manager), and a nil Manager must read as "no gate" rather than panic.
+func (m *Manager) ScopeActive() bool { return m != nil && m.scopeCheck.Load() != nil }
 
 // ScopeAllows reports whether host is covered by the enforced scope union and
 // which tasks declared it. With no gate installed it allows everything (legacy
 // behaviour); with a gate installed it is the single source of truth for the
 // in-process egress checks (custom HTTP tool, MCP launches).
+// nil-receiver safe (see ScopeActive).
 func (m *Manager) ScopeAllows(host string) (bool, []int64) {
+	if m == nil {
+		return true, nil
+	}
 	if p := m.scopeCheck.Load(); p != nil {
 		return (*p)(host)
 	}
