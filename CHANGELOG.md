@@ -45,6 +45,25 @@
 
 
 
+
+### 授权门 UI、API 扩展与 WebSocket 技能（2026-11-03 午后）
+
+#### 新增
+
+- **任务详情「授权范围」tab**：开关范围强制、填写授权依据、查看已声明范围（类型/值/来源/依据，逐行待删确认）、手动添加条目。主机类（根域/子域/IP/网段/企业）与统计类（备案号/关键词）在界面上区分并分别计数——后者不参与强制判定。
+- **PUT /api/tasks/{id}/scope-gate 支持 add[]/remove[]**：UI 因此可以自己完成范围声明，不必绕道 agent 工具；新增条目 source='manual'（来源可审计），返回逐条错误，部分失败可见而非静默。
+- **WebSocket 滥用技能族**（补齐 9 类清单）：`range_ws.py` 用 stdlib 手写 RFC6455（不引入依赖），`/ws` 不校验 Origin 且消息层不校验频道归属，`/ws-secure` 两者都校验；探针 5 项（CSWSH、跨频道订阅 + 3 条基线，保证命中非恒真）。
+- **记分卡 20 → 21 项全绿**（技能 lint 23 个）。
+
+#### 契约对齐
+
+- 后端 `declared` 用前端既有 `TaskScopeRow` 的字段名（task_id/company_id/company_name）序列化，不再造第二份近似类型。
+- `TestScopeGateAPIAddRemove`：真库驱动 PUT→GET→remove，并固定 root_domain 的归一化行为（`api.scope-test.example` 存为可注册根域 `scope-test.example`——这正是声明根域的语义）。
+
+#### 清理
+
+- exe 备份 18 个共 858MB → 保留最新 2 个 + `.prev`/`.noembed`，释放 628MB。
+
 ### 授权门绕过修补（2026-11-03）
 
 #### 修复的绕过路径
