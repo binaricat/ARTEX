@@ -106,3 +106,16 @@ func (s *Set) Covers(host string) bool {
 
 // Empty 报告是否未声明任何范围。
 func (s *Set) Empty() bool { return len(s.Domains) == 0 && len(s.Nets) == 0 }
+
+// CoversAny reports the indices of the sets that cover host. 授权门的多任务并集
+// 判定放在这里（纯函数、可单测）：Manager 的代理门与各执行器的进程内检查共用
+// 同一套语义，避免"代理放行但执行器拒绝"这类不一致。
+func CoversAny(sets []*Set, host string) []int {
+	var hits []int
+	for i, s := range sets {
+		if s != nil && s.Covers(host) {
+			hits = append(hits, i)
+		}
+	}
+	return hits
+}

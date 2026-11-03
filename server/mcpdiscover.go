@@ -21,13 +21,21 @@ type mcpClient interface {
 }
 
 // connectMCP dials one MCP server per its transport. Callers must Close the client.
-func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+// envOverride carries extra env for stdio servers (the proxy env that keeps the
+// server's own egress inside the authorization gate and the traffic recorder).
+func connectMCP(ctx context.Context, m *db.MCPServer, envOverride map[string]string) (mcpClient, error) {
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		env := jsonStrMap(m.Env)
+		for k, v := range envOverride {
+			if _, exists := env[k]; !exists { // 用户显式配置优先
+				env[k] = v
+			}
+		}
+		return mcp.NewStdioClient(ctx, m.Name, m.Command, env, jsonStrSlice(m.Args)...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
@@ -47,7 +55,7 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	cl, err := connectMCP(ctx, m)
+	cl, err := connectMCP(ctx, m, s.mcpEnvOverride())
 	if err != nil {
 		return err
 	}

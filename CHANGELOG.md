@@ -44,6 +44,27 @@
 对照：改动前同样的「网关 500 No available channel」会让任务在同一模型上钉死 30 分钟以上，而链上还有 2 个 ready 配置从未被使用。
 
 
+
+### 授权门绕过修补（2026-11-03）
+
+#### 修复的绕过路径
+
+- **自定义 HTTP 工具直连**：tools 表 kind='http' 的工具只在 `use_recording_proxy` 为真时走记录代理，否则直连 → 完全绕过授权门。现在：① 发起请求前按同一套语义做进程内主机核对（范围外直接拒绝并给出声明方任务 id）；② 门启用且工具未显式指定代理时强制改走记录代理（结构性强制 + 流量入库）；用户显式配置的代理仍被尊重（进程内检查兜底）。
+- **自定义 Python 脚本工具**：子进程没有继承代理 env，脚本里的 HTTP 客户端直连联网。现在注入与 agent Bash 同构的代理 env（HTTP(S)_PROXY/ALL_PROXY/NODE_USE_ENV_PROXY + CA 变量组）。
+- **UI「测试工具」路径**：测试运行构造的 ToolContext 不带 env → 同样绕过。现在测试运行也带代理 env。
+- **MCP stdio 子进程**：MCP 服务自己的出站不受门约束。现在启动 stdio MCP 时注入代理 env（用户显式配置的同名变量优先）。
+- **共享判定**：多任务并集判定收敛到 `scopegate.CoversAny`（纯函数，单测覆盖），代理门与进程内检查共用同一语义——不会出现「代理放行但工具拒绝」的不一致。
+
+#### 测试
+
+- scopegate.CoversAny 4 项；server 侧 5 项（拒绝消息、门启停状态、并集语义、代理 env 形状、http 工具代理选择）；共 9 项新测试。
+
+#### 仍未覆盖的面（明示）
+
+- 远程 MCP（http/sse）服务端的自身出站不受本机门约束——那是用户自建的外部基础设施。
+- 浏览器类 MCP（自带浏览器内核）可访问任意地址，网关层无法代为拦截；如需强制，应在网络出口层做白名单。
+- Bash 层仍是 best-effort（命令文本提取主机名，变量拼接/IPv6/跳板中转不识别），主保证来自代理门。
+
 ### 技能族深化批次（2026-11-03，Phase 2+3）
 
 - **6 个新技术技能族**（每个含 SKILL.md 边界/方法论/契约 + stdlib 探针 + 靶场端点）：request-smuggling（CL.TE desync 独立前后端靶场）、oauth-flow-abuse（redirect_uri 前缀绕过/授权码复用/state 缺失）、nosql-injection（$ne/$regex/$gt + 标量基线）、prototype-pollution（__proto__ 无守卫合并 → /config 可见）、password-reset-poisoning（X-Forwarded-Host 投毒 → 模拟收件箱验证）、cache-deception（.js 后缀私有数据 + 可缓存 + 匿名可读）。
