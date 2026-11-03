@@ -17,6 +17,16 @@ import (
 type scopeGateStateReq struct {
 	Enforced           bool   `json:"enforced"`
 	AuthorizationBasis string `json:"authorization_basis"`
+	// 可选：手动增删范围条目（source='manual'）。UI 用它完成「声明范围」这件事，
+	// 不必再让 agent 侧工具代劳。Add 的条目在返回里带上新 id。
+	Add    []scopeAddReq `json:"add"`
+	Remove []int64       `json:"remove"`
+	Reason string        `json:"reason"`
+}
+
+type scopeAddReq struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
 }
 
 func (s *Server) getScopeGate(w http.ResponseWriter, r *http.Request) {
@@ -36,11 +46,18 @@ func (s *Server) getScopeGate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// 字段名与前端既有 TaskScopeRow 对齐（一份类型，不造近似的第二份）。
 	declared := make([]map[string]any, 0, len(rows))
 	for _, ts := range rows {
+		var companyID any
+		if ts.CompanyID != nil && *ts.CompanyID > 0 {
+			companyID = *ts.CompanyID
+		}
 		declared = append(declared, map[string]any{
-			"id": ts.ID, "kind": ts.Kind, "domain": ts.Domain, "net": ts.Net,
-			"value": ts.Value, "company": ts.CompanyName, "source": ts.Source, "reason": ts.Reason,
+			"id": ts.ID, "task_id": ts.TaskID, "kind": ts.Kind,
+			"company_id": companyID, "company_name": ts.CompanyName,
+			"domain": ts.Domain, "net": ts.Net, "value": ts.Value,
+			"source": ts.Source, "reason": ts.Reason,
 		})
 	}
 	writeJSON(w, 200, map[string]any{
@@ -63,12 +80,39 @@ func (s *Server) putScopeGate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// 增删范围条目（source='manual'：与 agent/auto 区分，便于审计谁声明的) 。
+	reason := req.Reason
+	if reason == "" {
+		reason = "UI 手动声明"
+	}
+	var added []map[string]any
+	errs := map[string]string{}
+	for i, a := range req.Add {
+		ts, aerr := s.m.assets.AddAgentScope(id, a.Kind, a.Value, reason, "manual")
+		if aerr != nil {
+			errs["add["+strconv.Itoa(i)+"]"] = aerr.Error()
+			continue
+		}
+		added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value})
+	}
+	var removed []int64
+	for _, sid := range req.Remove {
+		if ok, derr := s.m.assets.DeleteTaskScope(id, sid); derr != nil {
+			errs["remove["+strconv.FormatInt(sid, 10)+"]"] = derr.Error()
+		} else if ok {
+			removed = append(removed, sid)
+		}
+	}
 	if s.m.ScopeGate() != nil {
 		s.m.ScopeGate().Invalidate(id)
 	}
 	s.m.RefreshScopeGate(context.Background(), s.m.List())
-	log.Printf("[scope-gate] 任务 #%d 强制=%v（依据: %s）", id, req.Enforced, req.AuthorizationBasis)
-	writeJSON(w, 200, map[string]any{"enforced": req.Enforced, "authorization_basis": req.AuthorizationBasis})
+	log.Printf("[scope-gate] 任务 #%d 强制=%v（依据: %s，新增 %d，删除 %d）", id, req.Enforced, req.AuthorizationBasis, len(added), len(removed))
+	out := map[string]any{"enforced": req.Enforced, "authorization_basis": req.AuthorizationBasis, "added": added, "removed": removed}
+	if len(errs) > 0 {
+		out["errors"] = errs
+	}
+	writeJSON(w, 200, out)
 }
 
 // taskScopeInvalidated is the agent-side add_task_scope invalidation hook: engine

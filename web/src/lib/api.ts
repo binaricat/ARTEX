@@ -82,6 +82,9 @@ import type {
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
+  TaskScopeGate,
+  TaskScopeGateResult,
+  TaskScopeGateUpdate,
   TaskScopeRow,
   TaskTemplate,
   TokenTotal,
@@ -230,6 +233,12 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  // ---- 授权门（任务范围强制）----
+  // 读：当前开关 + 授权依据 + 已声明范围；写：开关/依据/手动增删条目。
+  // 写入后后端立即刷新强制集合（不必等 30s 缓存 TTL）。
+  taskScopeGate: (id: string) => get<TaskScopeGate>(`/tasks/${encodeURIComponent(id)}/scope-gate`),
+  saveTaskScopeGate: (id: string, body: TaskScopeGateUpdate) =>
+    put<TaskScopeGateResult>(`/tasks/${encodeURIComponent(id)}/scope-gate`, body),
   createTask: (input: {
     name?: string;
     categoryId?: number;
