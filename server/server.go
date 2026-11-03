@@ -148,7 +148,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile: map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
@@ -563,15 +563,44 @@ func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
 // knows whether to add a config, activate one, or pick one for this conversation
 // — rather than a flat "not configured" that hides which of those it is.
 func (s *Server) chatUnavailableReason() string {
-	if s.m.pg != nil {
-		if profiles, err := s.m.pg.ListProfiles(); err == nil && len(profiles) == 0 {
-			return "尚未配置 LLM：请到 系统 → LLM 配置 添加一个配置"
-		}
-		if active, err := s.m.pg.ActiveProfile(); err == nil && active == nil {
-			return "没有已激活的 LLM 配置：请到 系统 → LLM 配置 激活一个，或在本对话为该会话指定一个配置"
+	if s.m.pg == nil {
+		return chatReasonNotReady
+	}
+	profiles, listErr := s.m.pg.ListProfiles()
+	var hasActive bool
+	var activeErr error
+	if listErr == nil {
+		if active, err := s.m.pg.ActiveProfile(); err != nil {
+			activeErr = err
+		} else {
+			hasActive = active != nil
 		}
 	}
-	return "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
+	return chatReasonFor(len(profiles), hasActive, listErr, activeErr)
+}
+
+const (
+	chatReasonNoProfile = "尚未配置 LLM：请到 系统 → LLM 配置 添加一个配置"
+	chatReasonNoActive  = "没有已激活的 LLM 配置：请到 系统 → LLM 配置 激活一个，或在本对话为该会话指定一个配置"
+	chatReasonNotReady  = "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
+)
+
+// chatReasonFor is the pure decision behind chatUnavailableReason: it maps the
+// profile-table state to the operator-facing message.
+//
+// Pure on purpose. The test that pinned these three messages used to empty
+// llm_profiles to reach the "nothing configured" state — and since tests run
+// against whatever database DSN() points at, running the suite deleted a real
+// installation's LLM profiles (2026-11-03: 8 profiles lost in this repo's dev
+// DB). A pure function is testable in all three states without touching a table.
+func chatReasonFor(profileCount int, hasActive bool, listErr, activeErr error) string {
+	if listErr == nil && profileCount == 0 {
+		return chatReasonNoProfile
+	}
+	if listErr == nil && activeErr == nil && !hasActive {
+		return chatReasonNoActive
+	}
+	return chatReasonNotReady
 }
 
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
@@ -1442,8 +1471,8 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
-	ScopeEnforced       bool     `json:"scope_enforced"`            // 授权门:true=强制任务范围(未声明主机的出站请求被拒)。默认 false 保持既有行为。
-	AuthorizationBasis   string   `json:"authorization_basis"`       // 授权依据引用(工单号/合同/书面同意),仅声明与审计。
+	ScopeEnforced        bool     `json:"scope_enforced"`              // 授权门:true=强制任务范围(未声明主机的出站请求被拒)。默认 false 保持既有行为。
+	AuthorizationBasis   string   `json:"authorization_basis"`         // 授权依据引用(工单号/合同/书面同意),仅声明与审计。
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1495,7 +1524,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
-		ScopeEnforced: req.ScopeEnforced, AuthorizationBasis: strings.TrimSpace(req.AuthorizationBasis),
+		ScopeEnforced:   req.ScopeEnforced, AuthorizationBasis: strings.TrimSpace(req.AuthorizationBasis),
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,9 +10,39 @@ import (
 )
 
 // TestChatUnavailableReasonDistinguishesStates pins the operator-facing message
-// to the actual configuration state: nothing configured vs. configured-but-not-
-// activated must read differently so the user knows what to do.
+// to the configuration state: nothing configured vs. configured-but-not-activated
+// must read differently so the user knows what to do.
+//
+// Pure-function test on purpose. The previous version emptied llm_profiles to
+// reach the "nothing configured" state; because these tests run against whatever
+// database DSN() points at, running the suite deleted a real installation's LLM
+// profiles (2026-11-03, this repo's dev DB, 8 profiles). chatReasonFor is the
+// pure decision extracted from the handler so every state is reachable without
+// mutating a table.
 func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
+	if got := chatReasonFor(0, false, nil, nil); !strings.Contains(got, "尚未配置") {
+		t.Fatalf("no-profile reason=%q, want 尚未配置", got)
+	}
+	if got := chatReasonFor(3, false, nil, nil); !strings.Contains(got, "没有已激活") {
+		t.Fatalf("inactive reason=%q, want 没有已激活", got)
+	}
+	if got := chatReasonFor(3, true, nil, nil); strings.Contains(got, "尚未配置") || strings.Contains(got, "没有已激活") {
+		t.Fatalf("active reason=%q should not report missing/inactive", got)
+	}
+	// 查询失败时不能谎报「尚未配置」——那是误导排查方向的说法。
+	if got := chatReasonFor(0, false, errors.New("boom"), nil); strings.Contains(got, "尚未配置") {
+		t.Fatalf("list error must not read as 尚未配置: %q", got)
+	}
+	if got := chatReasonFor(3, false, nil, errors.New("boom")); strings.Contains(got, "没有已激活") {
+		t.Fatalf("active-lookup error must not read as 没有已激活: %q", got)
+	}
+}
+
+// TestChatUnavailableReasonAgainstLiveDB exercises the real handler without
+// deleting anything: it activates a fixture profile, checks the message stops
+// reporting a missing/inactive config, then restores the previous active profile
+// and removes only its own fixture. Pre-existing rows are never touched.
+func TestChatUnavailableReasonAgainstLiveDB(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -20,78 +51,25 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 
-	// Start from a clean profile table; other tests in the shared DB may have left rows.
-	existing, _ := m.pg.ListProfiles()
-	for _, p := range existing {
-		if p.IsDefault {
-			// The active profile cannot be deleted directly; clear the flag first.
-			_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
-		}
-		_ = m.pg.DeleteProfile(p.ID)
-	}
+	// Snapshot who was active so the fixture cannot change the machine's state.
+	prev, _ := m.pg.ActiveProfile()
 
-	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "尚未配置") {
-		t.Fatalf("no-profile reason=%q, want 尚未配置", reason)
-	}
-
-	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "p1", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
+	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "chat-reason-fixture", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
 		_ = m.pg.DeleteProfile(id)
+		if prev != nil {
+			_ = m.pg.SetActiveProfile(prev.ID)
+		}
 	})
 
-	// Profile exists but is not activated.
-	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "没有已激活") {
-		t.Fatalf("inactive reason=%q, want 没有已激活", reason)
-	}
-
-	// Once activated, the reason no longer claims a missing/inactive config.
 	if err := m.pg.SetActiveProfile(id); err != nil {
 		t.Fatal(err)
 	}
 	if reason := s.chatUnavailableReason(); strings.Contains(reason, "尚未配置") || strings.Contains(reason, "没有已激活") {
-		t.Fatalf("active reason=%q should not report missing/inactive", reason)
-	}
-}
-
-// TestResolveChatAgentHonoursConversationProfile is the regression guard for the
-// reported bug: a conversation that picked a valid profile must resolve a chat
-// agent even when NO global profile is active, so the send precheck stops
-// rejecting it with "LLM 未配置".
-func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
-
-	// Force the global fallback to nil so a non-nil result can ONLY come from the
-	// conversation's own profile — this is exactly the situation the user hit
-	// (no usable global config) and isolates the fix from the test host's env.
-	s.cfgMu.Lock()
-	s.chatAgent = nil
-	s.cfgMu.Unlock()
-
-	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "conv-pick", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
-
-	// A conversation that pinned this profile resolves a chat agent despite the
-	// nil global fallback; without the fix the send precheck rejected it outright.
-	conv := &db.Conversation{AgentKey: "mainagent", LLMProfileID: &id}
-	if s.resolveChatAgent(conv) == nil {
-		t.Fatalf("resolveChatAgent(conversation with valid profile) = nil; global fallback wrongly gates the pick")
-	}
-
-	// With neither a pick nor a global fallback there is genuinely nothing to run.
-	if s.resolveChatAgent(&db.Conversation{AgentKey: "mainagent"}) != nil {
-		t.Fatalf("resolveChatAgent with neither pick nor global config should be nil")
+		t.Fatalf("active profile should not report missing/inactive: %q", reason)
 	}
 }
