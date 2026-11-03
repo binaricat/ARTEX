@@ -70,3 +70,37 @@ SELECT exploration_id,
 FROM exploration_nodes
 WHERE kind = 'intent' AND state NOT IN ('deleted')
 GROUP BY exploration_id ORDER BY exploration_id DESC LIMIT 20;
+
+\echo '=== Q9 按技术类发现率（vulnclass × 加载过对应技能的任务 → findings，找「加载了但没产出」的技能）==='
+SELECT su.skill,
+       count(DISTINCT su.task_id)                                                     AS tasks_loaded,
+       count(DISTINCT f.id)                                                           AS findings_in_those_tasks,
+       count(DISTINCT f.id) FILTER (WHERE f.severity IN ('critical','high'))          AS high_or_critical,
+       round(coalesce(count(DISTINCT f.id)::numeric / nullif(count(DISTINCT su.task_id), 0), 0), 2) AS findings_per_task,
+       max(f.created_at)                                                              AS last_finding
+FROM skill_usage su
+LEFT JOIN findings f ON f.task_id = su.task_id AND (f.vulnclass ILIKE '%' || split_part(su.skill, '-', 1) || '%' OR f.vulnclass ILIKE '%' || su.skill || '%')
+WHERE su.found
+GROUP BY su.skill ORDER BY tasks_loaded DESC;
+
+\echo '=== Q10 链完整率（chain-attack/多技能任务：加载>=2个技能的任务占比与它们的 finding 产出）==='
+WITH multi AS (
+  SELECT task_id, count(DISTINCT skill) AS skills_loaded
+  FROM skill_usage WHERE found AND task_id IS NOT NULL
+  GROUP BY task_id HAVING count(DISTINCT skill) >= 2
+)
+SELECT (SELECT count(*) FROM multi)                                                             AS multi_skill_tasks,
+       (SELECT count(*) FROM tasks)                                                             AS all_tasks,
+       (SELECT count(*) FROM findings f WHERE f.task_id IN (SELECT task_id FROM multi))         AS findings_in_multi,
+       (SELECT count(*) FROM findings f WHERE f.task_id IN (SELECT task_id FROM multi) AND f.severity IN ('critical','high')) AS high_in_multi;
+
+\echo '=== Q11 新技能族采用追踪（6 新家族的加载与产出）==='
+SELECT su.skill,
+       count(*)                                    AS loads,
+       count(DISTINCT su.task_id)                  AS tasks,
+       count(*) FILTER (WHERE NOT su.found)        AS miss_attempts,
+       max(su.ts)                                  AS last_used
+FROM skill_usage su
+WHERE su.skill IN ('request-smuggling','oauth-flow-abuse','nosql-injection','prototype-pollution','password-reset-poisoning','cache-deception')
+GROUP BY su.skill ORDER BY loads DESC;
+
