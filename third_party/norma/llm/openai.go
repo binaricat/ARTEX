@@ -275,7 +275,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				return
 			}
 			if streamErr != nil {
-				yield(StreamEvent{}, streamErr)
+				yield(StreamEvent{}, stalledErr(wd, wctx, streamErr))
 				return
 			}
 			// Empty completion: re-request a few times before surfacing it. Safe

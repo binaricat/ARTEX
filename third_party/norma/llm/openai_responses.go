@@ -158,7 +158,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 				return
 			}
 			if serr != nil {
-				yield(StreamEvent{}, serr)
+				yield(StreamEvent{}, stalledErr(wd, wctx, serr))
 				return
 			}
 			if data == "" {

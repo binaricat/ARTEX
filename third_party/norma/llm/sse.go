@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -60,20 +62,45 @@ func (s *sseScanner) next() (event, data string, err error) {
 // Package var so tests can shorten it.
 var DefaultSSEIdleTimeout = 5 * time.Minute
 
+// ErrStreamStalled marks a request cancelled because the upstream went silent (idle
+// watchdog) rather than because the caller cancelled the turn. The distinction is
+// load-bearing: a stalled upstream must fail over to the next profile, while a
+// caller cancel/task deadline must NOT (retrying the user's intent would be wrong).
+var ErrStreamStalled = errors.New("llm: upstream stalled (no SSE frame)")
+
 // idleWatchdog cancels its context when reset() is not called within d — i.e.
 // when no SSE frame arrived for d. The underlying HTTP read unblocks via the
 // cancelled request context.
 type idleWatchdog struct {
-	cancel context.CancelFunc
+	cancel context.CancelFunc // plain cancel: normal teardown must NOT read as a stall
 	timer  *time.Timer
 	d      time.Duration
 }
 
 func startIdleWatchdog(parent context.Context, d time.Duration) (context.Context, *idleWatchdog) {
-	ctx, cancel := context.WithCancel(parent)
-	w := &idleWatchdog{cancel: cancel, d: d}
-	w.timer = time.AfterFunc(d, cancel)
+	ctx, cancel := context.WithCancelCause(parent)
+	w := &idleWatchdog{cancel: func() { cancel(context.Canceled) }, d: d}
+	// Only the timer labels the cancellation as a stall, so a normal completion
+	// (stop) can never be mistaken for one downstream.
+	w.timer = time.AfterFunc(d, func() { cancel(ErrStreamStalled) })
 	return ctx, w
+}
+
+// stalledErr labels a mid-stream read error as ErrStreamStalled when the idle
+// watchdog (not the caller) fired. The pool then fails this profile over instead
+// of treating the silence as a user cancellation.
+func stalledErr(w *idleWatchdog, ctx context.Context, err error) error {
+	if w.stalled(ctx) {
+		return fmt.Errorf("%w: %v", ErrStreamStalled, err)
+	}
+	return err
+}
+
+// stalled reports whether this watchdog's context was cancelled by the timer
+// rather than by the parent — i.e. the upstream stalled. Callers use it to build
+// an ErrStreamStalled-carrying error so the failover chain retries elsewhere.
+func (w *idleWatchdog) stalled(ctx context.Context) bool {
+	return w != nil && errors.Is(context.Cause(ctx), ErrStreamStalled)
 }
 
 // reset re-arms the timer after a frame was consumed.

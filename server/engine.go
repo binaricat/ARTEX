@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,6 +26,71 @@ import (
 func isFKViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+// isLLMUnavailable reports whether err means "no LLM could serve this call right
+// now" — the whole chain exhausted (all cooling/failing) or the upstream stalled
+// until the watchdog gave up. Those two deserve a user-visible notice; ordinary
+// per-call 4xx/parse errors do not.
+func isLLMUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, llmpool.ErrExhausted) || errors.Is(err, llm.ErrStreamStalled) {
+		return true
+	}
+	// 链塌到 <2 个成员时池子不启用，失败是裸 provider 错误（连接被拒/DNS/超时/鉴权/额度），
+	// 那些同样意味着「现在没有可用的 LLM」，也该提示用户。
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, m := range []string{"connection refused", "no such host", "i/o timeout", "connectex", "connection reset", "status 401", "status 402", "status 403", "context deadline exceeded"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteLLMUnavailableReason is the model_error variant: a worker's turn can end with
+// reason=model_error while err is nil, so the reason string is the signal. Emits the
+// same throttled notice.
+func (e *Engine) noteLLMUnavailableReason(t *Task, reason string) {
+	if t == nil || reason != string(harness.ReasonModelError) {
+		return
+	}
+	now := time.Now()
+	if v, ok := e.llmNote.Load(t.ID); ok {
+		if last, _ := v.(int64); last > 0 && now.Sub(time.Unix(last, 0)) < 5*time.Minute {
+			return
+		}
+	}
+	e.llmNote.Store(t.ID, now.Unix())
+	log.Printf("[llm] task %s: 模型调用失败(model_error) — 已提示用户检查 LLM 配置", t.ID)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "⚠ 模型调用失败：LLM 全部不可用或全部超时（可能已熔断）。任务会自动重试。请到 系统 → LLM 配置 检查网络与各配置的熔断状态"})
+}
+
+// noteLLMUnavailable emits a throttled, user-visible activity when a task's LLM is
+// fully unavailable, so the operator learns why a task stopped making progress
+// instead of staring at a silent stall. Throttled per task (5 min): the planner's
+// 15s retry ladder would otherwise flood the transcript.
+func (e *Engine) noteLLMUnavailable(t *Task, err error) {
+	if t == nil || !isLLMUnavailable(err) {
+		return
+	}
+	now := time.Now()
+	if v, ok := e.llmNote.Load(t.ID); ok {
+		if last, _ := v.(int64); last > 0 && now.Sub(time.Unix(last, 0)) < 5*time.Minute {
+			return
+		}
+	}
+	e.llmNote.Store(t.ID, now.Unix())
+	log.Printf("[llm] task %s: LLM 全部不可用(%v) — 已提示用户", t.ID, err)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "⚠ LLM 全部不可用（全部超时或熔断）：任务会自动重试。请到 系统 → LLM 配置 检查网络与各配置的熔断状态"})
 }
 
 // dropReason classifies why an activity write was dropped, so the log can be
@@ -102,6 +169,7 @@ type Engine struct {
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
+	llmNote  sync.Map // taskID -> int64 unix, last time we told the user "all LLMs are unavailable" (throttle)
 
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
@@ -928,6 +996,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			e.noteLLMUnavailable(t, err)
 			// 失败的一轮必须自己安排重试。循环其余部分只等「边沿触发」和心跳，而前沿为空
 			// 时不会产生任何边沿（没有 worker 收工、没有新发现），任务就会一直静置到下一次
 			// 心跳——2026-11-01 实测 planner 报错后 2.5 分钟零进展（open/running 意图都是 0），
@@ -1091,6 +1160,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
 		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
+		e.noteLLMUnavailableReason(t, string(reason))
 		if sleepCtx(workCtx, retryBackoff) {
 			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
 		}

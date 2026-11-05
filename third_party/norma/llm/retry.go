@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,15 +38,22 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			return resp, nil
 		}
 
+		// A watchdog stall (upstream silent) is NOT a caller cancellation: it must
+		// stay retryable here and, once the ladder is spent, surface as
+		// ErrStreamStalled so the pool can fail over to another profile.
+		stalled := errors.Is(context.Cause(ctx), ErrStreamStalled)
 		retryable := false
 		switch {
 		case err != nil:
-			retryable = ctx.Err() == nil // transient network error (not cancellation)
+			retryable = ctx.Err() == nil || stalled // transient network error / stalled upstream (not caller cancellation)
 		case isRetryableStatus(resp.StatusCode):
 			retryable = true
 		}
 		if attempt >= retries || !retryable {
 			if err != nil {
+				if stalled {
+					return nil, fmt.Errorf("%w: %v", ErrStreamStalled, err)
+				}
 				return nil, err
 			}
 			data, _ := io.ReadAll(resp.Body)

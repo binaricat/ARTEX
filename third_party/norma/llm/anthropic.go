@@ -133,7 +133,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 				return
 			}
 			if serr != nil {
-				yield(StreamEvent{}, serr)
+				yield(StreamEvent{}, stalledErr(wd, wctx, serr))
 				return
 			}
 			if data == "" {
