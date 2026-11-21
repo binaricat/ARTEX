@@ -3314,8 +3314,6 @@ func (s *Server) settingsPayload() map[string]any {
 		// 实验功能:noa 模型驱动上下文压缩(默认关)。开启后平台接入的四类 agent 由 noa
 		// 接管上下文压缩,取代内置 compaction;每 run 读一次,对之后启动的 run 生效。
 		"noa_compaction": s.m.NoaCompactionEnabled(),
-		// P0-3 磁盘保留期:终态任务 tasks/ 目录 + transcripts 保留天数(0=关,默认30)。
-		"task_file_retention_days": s.fileRetentionPolicyFromSettings().TaskFileKeepDays,
 	}
 }
 
@@ -3363,8 +3361,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// 实验功能:noa 上下文压缩开关(默认关);每 run 读,对之后启动的 run 生效,无需重建 agent。
 		NoaCompaction *bool `json:"noa_compaction"`
-		// P0-3 磁盘保留期:终态任务工作目录+转录保留天数(0=关闭磁盘清理)。
-		TaskFileRetentionDays *int `json:"task_file_retention_days"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3385,16 +3381,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.TaskFileRetentionDays != nil {
-		if *req.TaskFileRetentionDays < 0 || *req.TaskFileRetentionDays > 3650 {
-			writeErr(w, 400, "task_file_retention_days 取值范围 0(关闭)~3650")
-			return
-		}
-		if err := s.m.pg.SetSetting("task_file_retention_days", strconv.Itoa(*req.TaskFileRetentionDays)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
