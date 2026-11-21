@@ -29,4 +29,33 @@ func (s *Server) startRetentionWorker() {
 		}()
 		pg.RunRetention(s.ctx, retentionInterval)
 	}()
+	// P0-3: 磁盘侧保留期（终态任务 tasks/ 目录 + transcripts）。与 DB 侧同一 6h
+	// 节拍，但独立 goroutine：磁盘清理可能慢（大目录 rename+RemoveAll），不该
+	// 拖住 pg.RunRetention 的节拍；启动先等 2 分钟，避开启动高峰。
+	go func() {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(2 * time.Minute):
+		}
+		run := func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[retention] 磁盘清理循环异常退出: %v", r)
+				}
+			}()
+			s.runFileRetention(s.ctx)
+		}
+		run()
+		t := time.NewTicker(retentionInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-t.C:
+				run()
+			}
+		}
+	}()
 }
