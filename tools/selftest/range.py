@@ -22,6 +22,9 @@ ARTEX 攻击技能族自证靶场 —— 故意含漏洞的教学用目标，std
   /nosql/login       NoSQL 操作符注入（$ne/$regex 原样解释）
   /reset + /inbox/<u> 密码重置投毒（链接 host 取自 X-Forwarded-Host）
   /avatar/<u>.js     缓存欺骗（私有数据 + 可缓存后缀）
+  /version /api /api/v1/*  容器/编排面（k8s 匿名可读；/api/v1/secrets 403 RBAC 基线）
+  /containers/json /v2/keys/ /pods  Docker API / etcd v2 / kubelet 未授权只读 mock
+  /cloud-cred/*      云凭据 mock（whoami/list-buckets/list-instances，Bearer token 校验）
 """
 import argparse, hashlib, hmac, html, json, base64, os, re, shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +48,7 @@ NOSQL_USERS = {"admin": {"pw": "s3cr3t!", "role": "admin"},
                "alice": {"pw": "password123", "role": "user"}}
 STORED_PROFILES = {}                   # user -> nick（二阶注入的存储位）
 EMAILS = {"alice": "alice@corp.test", "admin": "root@corp.test"}  # 缓存欺骗的"私有数据"
+MOCK_CRED = "mock-cred-token-12345678"  # 云凭据 mock 的有效 token（经 Bearer 头校验）
 
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def b64u_dec(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
@@ -224,6 +228,48 @@ class Handler(BaseHTTPRequestHandler):
             user = path[len("/inbox/"):]
             info = RESET_TOKENS.get(user)
             self.json(200, {"user": user, "reset_link": (info or {}).get("link", "")})
+        elif path == "/version":
+            # 容器面 mock：k8s gitVersion 与 Docker ApiVersion 共用一个版本端点
+            self.json(200, {"gitVersion": "v1.29.4", "major": "1", "minor": "29", "gitCommit": "mock-commit",
+                            "ApiVersion": "1.47.2", "Os": "linux", "Arch": "amd64"})
+        elif path == "/api":
+            self.json(200, {"kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": []})
+        elif path == "/api/v1/namespaces":
+            self.json(200, {"kind": "NamespaceList", "apiVersion": "v1",
+                            "items": [{"metadata": {"name": "default"}}]})
+        elif path == "/api/v1/pods":
+            self.json(200, {"kind": "PodList", "apiVersion": "v1", "items": []})
+        elif path == "/api/v1/secrets":
+            # 基线：secrets 读取被 RBAC 拒绝 → 探针必须判 AUTH 而不是 HIT
+            self.json(403, {"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                            "message": "secrets is forbidden: User cannot list resource", "reason": "Forbidden", "code": 403})
+        elif path == "/containers/json":
+            # Docker API 未授权（2375 暴露语义）：只读容器清单
+            self.reply(200, json.dumps([{"Id": "a1b2c3d4e5f60011", "Image": "nginx:latest",
+                                         "Names": ["/range-web"], "State": "running"}]), "application/json")
+        elif path == "/v2/keys/":
+            # etcd v2 未授权读：只列目录前缀，不放真实 secret 值
+            self.json(200, {"action": "get", "node": {"key": "/", "dir": True,
+                                                      "nodes": [{"key": "/registry", "dir": True}]}})
+        elif path == "/pods":
+            # kubelet 10250 匿名只读
+            self.json(200, {"kind": "PodList", "apiVersion": "v1", "items": []})
+        elif path.startswith("/cloud-cred/"):
+            # 云凭据 mock：Bearer 校验失败 → 403（探针必须判 AUTH）；只读枚举端点
+            tok = self.headers.get("Authorization", "").replace("Bearer ", "")
+            if tok != MOCK_CRED:
+                self.json(403, {"error": "SignatureDoesNotMatch: invalid credential"})
+                return
+            sub = path[len("/cloud-cred/"):]
+            if sub == "whoami":
+                self.json(200, {"account": "acs:mock::1024330011:root", "cloud": "mock-cloud",
+                                "arn_prefix": "acs:ram::1024330011:role/prod"})
+            elif sub == "list-buckets":
+                self.json(200, {"buckets": ["corp-prod-assets", "corp-backup-logs"]})
+            elif sub == "list-instances":
+                self.json(200, {"instances": ["i-bp1mock123abc"]})
+            else:
+                self.json(404, {"error": "no such endpoint"})
         elif path.startswith("/up/"):
             name = os.path.basename(urllib.parse.unquote(path[len("/up/"):]))
             fp = os.path.join(UPDIR, name)

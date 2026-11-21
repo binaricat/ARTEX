@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -250,6 +251,51 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
+// testDBNoEgress reports whether the configured database is a test database.
+// Test suites set ARTEX_PG_DSN to a *_test database; any real LLM profile leaked
+// there (a fixture whose t.Cleanup did not run) used to make the engine fire
+// live calls at real vendor endpoints (2026-11-21: anthropic 403 spam from a
+// leaked chat-reason-fixture). Anything non-loopback counts as egress.
+func testDBNoEgress() bool {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		return false
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == "127.0.0.1" && strings.HasSuffix(u.Path, "_test")
+}
+
+// baseURLHost extracts the host from a base URL; empty when unset or unparseable.
+func baseURLHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	if u, err := url.Parse(raw); err == nil {
+		return u.Hostname()
+	}
+	return ""
+}
+
+// isLoopbackHost reports whether host is a loopback IP or localhost.
+func isLoopbackHost(host string) bool {
+	switch host {
+	case "localhost", "::1":
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
@@ -257,6 +303,14 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
 	if err != nil {
 		return nil, err
+	}
+	// Hard gate at the transport layer: when the DB is a local *_test database,
+	// only loopback hosts may actually be dialed. Construction stays allowed (unit
+	// tests build providers with fake URLs and never send requests); the gate fires
+	// on the real wire call instead — a leaked fixture profile pointing at a real
+	// vendor endpoint fails per-request, not at build time.
+	if testDBNoEgress() {
+		client.Transport = egressGuardTransport{base: client.Transport}
 	}
 	lc := llm.Config{
 		Format:     c.Format,
@@ -448,6 +502,20 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+}
+
+// egressGuardTransport blocks wire requests to non-loopback hosts. It sits
+// outside quotaAwareTransport so a blocked call never reaches the vendor.
+type egressGuardTransport struct {
+	base http.RoundTripper
+}
+
+func (t egressGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := req.URL.Hostname()
+	if !isLoopbackHost(host) {
+		return nil, fmt.Errorf("test-database egress guard: refusing request to %q (only loopback hosts are dialable while ARTEX_PG_DSN points at a *_test database)", req.URL.Host)
+	}
+	return t.base.RoundTrip(req)
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a

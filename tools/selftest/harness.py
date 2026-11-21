@@ -34,7 +34,7 @@ FAMILY = ["attack-playbook", "injection-exploit", "ssrf-exploit", "authz-bypass"
           "graphql-exploit", "logic-abuse", "chain-attack", "misconfig-exploit",
           "request-smuggling", "oauth-flow-abuse", "nosql-injection",
           "prototype-pollution", "password-reset-poisoning", "cache-deception",
-          "websocket-abuse"]
+          "websocket-abuse", "container-exploit", "cloud-cred-abuse"]
 
 def lint_skills():
     bad = []
@@ -256,6 +256,36 @@ def test_smuggling():
     except Exception: pass
     record("smuggle_probe(CL.TE desync)", rep.get("hits", 0) >= 2, "hits=" + str(rep.get("hits", 0)))
 
+# ---------- 18. container exposure ----------
+def test_container():
+    rc, out = run_script(os.path.join(SKILLS, "container-exploit", "scripts", "container_probe.py"),
+                         ["-u", BASE, "--out", "out-container"])
+    rep = {}
+    try: rep = json.load(open("out-container/report.json", encoding="utf-8"))
+    except Exception: pass
+    findings = rep.get("findings", [])
+    hits = rep.get("hits", 0)
+    auth_rows = [f for f in findings if f.get("verdict") == "AUTH"]
+    # 命中 ≥4 且至少 1 条 AUTH（secrets 403 基线）→ 判别非恒真（有权限边界）。
+    record("container_probe(编排面只读命中)", rc == 0 and hits >= 4 and len(auth_rows) >= 1,
+           "hits=%d auth=%d" % (hits, len(auth_rows)))
+
+# ---------- 19. cloud credential boundary ----------
+def test_cloud_cred():
+    rc, out = run_script(os.path.join(SKILLS, "cloud-cred-abuse", "scripts", "cred_probe.py"),
+                         ["--endpoint", BASE + "/cloud-cred", "--token", "mock-cred-token-12345678",
+                          "--out", "out-cred"])
+    rep = {}
+    try: rep = json.load(open("out-cred/report.json", encoding="utf-8"))
+    except Exception: pass
+    findings = rep.get("findings", [])
+    hits = rep.get("hits", 0)
+    auth_rows = [f for f in findings if f.get("verdict") == "AUTH"]
+    # 命中 ≥3（存在性+身份+至少一个边界）且明文 token 未落入报告（脱敏纪律）。
+    leaked = any("mock-cred-token-12345678" in json.dumps(f, ensure_ascii=False) for f in findings)
+    record("cred_probe(云凭据边界)", rc == 0 and hits >= 3 and not leaked,
+           "hits=%d auth=%d leaked_token=%s" % (hits, len(auth_rows), leaked))
+
 def main():
     os.chdir(HERE)
     print("== ARTEX 攻击技能族自证靶场 ==")
@@ -295,6 +325,8 @@ def main():
         test_second_order()
         test_smuggling()
         test_websocket()
+        test_container()
+        test_cloud_cred()
     finally:
         rng.terminate(); cb.terminate(); smg.terminate(); wsr.terminate()
     passed = sum(1 for _, ok, _ in RESULTS if ok)

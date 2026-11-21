@@ -65,6 +65,8 @@ description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）
 | **请求走私** | 代理/网关+应用服务器前后端架构、CL 与 TE 处理差异、响应错位/超时/重复 | request-smuggling |
 | **WebSocket** | ws://wss:// 端点、聊天/通知/协同/行情实时功能、握手 Origin 校验缺失 | websocket-abuse |
 | **缓存欺骗** | 登录后敏感 GET 接口位于 CDN/缓存层后、可附加静态后缀 | cache-deception |
+| **容器/编排面** | 6443/2375/2379/10250 端口、k8s `"kind":"Status"` 403 特征、Docker-Exposed 头、CI/运维面板链接 | container-exploit |
+| **云凭据边界** | ssrf 已证元数据可读、AWS_/ALIBABA_ 类环境变量痕迹、云 SDK 配置文件 | cloud-cred-abuse（承接 ssrf-exploit 第二环） |
 
 一个端点可能同时命中多类信号（如 /api/user/avatar?url=…&file=…）——这通常是最优先路线。
 

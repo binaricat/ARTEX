@@ -44,6 +44,7 @@ mcps: ScopeSentry
 
 <!-- Describe step-by-step instructions in Markdown. -->
 
-1. 
-2. 
-3. 
+1. 移动 API 面提取（APK/IPA → 端点与密钥材料）：反编译（jadx / apktool）后从字符串常量、okhttp/retrofit 注解、hosts/BaseUrl 提取 API 端点清单，连同硬编码的 API key / 签名盐（只记形态与前 4 位，明文不落报告）。端点清单 **insert_assets** 交给 api-recon 建资产，后续测试按总纲路由（这些端点通常缺 Web 防护，是 IDOR/注入高发面）。
+2. 证书绑定（pinning）判别：仅做**存在性**判别（连接被拒/握手失败特征），绕过实施（frida unpinning）仅限本地离线样本与明确授权的测试设备。
+3. 客户端本地存储敏感信息判别：SharedPreferences/MMKV/Keychain 里的 token 与凭据（脱敏记录存在性与形态）。
+4. 路由与门禁遵守本文件上方 RULES：动手前先 case-init 建 scope，auth 未 granted 不得 ACT。
