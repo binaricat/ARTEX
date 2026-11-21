@@ -59,6 +59,8 @@ var (
 		"用户暂停任务时，正在运行的主 Agent 对话也被同步取消。已经产生的活动记录会保留；恢复任务后不会自动重放本轮消息")
 	AbortChatTurnFinished = cause("chat_turn_finished", "本轮对话已正常结束并释放 context",
 		"本轮对话已正常结束，服务端正在释放该轮 context 资源。这不是运行中断；若它出现在中断消息中，说明取消与收场事件发生了竞态")
+	AbortChatTurnTimeout = cause("chat_turn_timeout", "本轮对话超过墙钟上限已中止",
+		"本轮对话超过了允许的墙钟上限（主 Agent 默认 30 分钟，可用 ARTEX_CHAT_TURN_TIMEOUT_SECONDS 调整；会话 Agent 仅在自身未配置运行预算时套用同一上限）已被强制中止，通常是某个工具调用或模型请求长时间没有返回。本轮已经产生的活动记录会保留，busy 状态已自动释放，可以直接发送下一条消息")
 
 	// Process-level and per-run hard backstop.
 	AbortShutdown = cause("shutdown", "后端进程正在关闭",

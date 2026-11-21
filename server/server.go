@@ -337,6 +337,27 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
+// chatTurnBudget is the wall-clock hard cap for one chat turn (main-agent turn or
+// standalone conversation turn) when no other budget governs it. Task main-agent
+// turns have NO budget otherwise (agentcore Options.MaxDuration is not set for
+// them), so a hung LLM call or a blocked tool previously left chatBusy stuck and
+// every later message 409'd until restart. A normal multi-tool turn runs minutes,
+// not half an hour — default 1800s. ARTEX_CHAT_TURN_TIMEOUT_SECONDS overrides,
+// clamped to [60, 7200] so a typo cannot wedge every turn or defeat the backstop.
+func (s *Server) chatTurnBudget() time.Duration {
+	const def, min, max = 1800, 60, 7200
+	if n, err := strconv.Atoi(os.Getenv("ARTEX_CHAT_TURN_TIMEOUT_SECONDS")); err == nil {
+		if n < min {
+			n = min
+		}
+		if n > max {
+			n = max
+		}
+		return time.Duration(n) * time.Second
+	}
+	return def * time.Second
+}
+
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	p, err := s.m.pg.ActiveProfile()
@@ -3614,7 +3635,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
-	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
+	// Hard wall-clock backstop for the turn. cancel stays registered in chatCancel
+	// (manual stop / task delete / shutdown path); the timeout child derives from it
+	// and carries the named abort cause so captureRunSession renders a clean
+	// 「本轮对话超过墙钟上限已中止」 result activity instead of a raw context error.
+	// The existing ctx.Err() != nil guard below already suppresses the raw-error
+	// activity when the budget fires. finishTaskChat's cancel(AbortChatTurnFinished)
+	// on the parent is unaffected — the child deadline does not cancel the parent.
+	turnCtx, turnCancel := context.WithTimeoutCause(ctx, s.chatTurnBudget(), agent.AbortChatTurnTimeout)
+	ctx = intercept.WithReviewContext(turnCtx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()
@@ -3651,6 +3680,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// handler returns immediately and the browser never needs to hold the request.
 		go func() {
 			defer func() {
+				turnCancel() // release the timeout child's timer
 				s.finishTaskChat(t.ID, cancel)
 			}()
 			// emit every step (thinking/tool_use/tool_result/text/result) so the main
@@ -3678,6 +3708,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := s.fallbackChat(t, req.Message)
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
+	turnCancel()
 	s.finishTaskChat(t.ID, cancel)
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
 }

@@ -548,6 +548,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	pg := s.m.pg
 	maxTurns := s.agentMaxTurns(c.AgentKey)
 	maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
+	cappedCtx, releaseCap := chatTurnCappedCtx(ctx, s.chatTurnBudget(), maxDuration)
+	defer releaseCap() // release the timer; base cancel in the turn defer stays authoritative
+	ctx = cappedCtx
 	webSearch := false
 	if a, err := pg.GetAgentByKey(c.AgentKey); err == nil && a != nil {
 		webSearch = a.WebSearch
@@ -570,6 +573,23 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
+}
+
+// chatTurnCappedCtx wraps a conversation-turn context with the chat-turn wall-clock
+// backstop ONLY when the agent has no budget of its own (maxDuration <= 0, i.e.
+// run_seconds=0 unbounded): without a cap a hung LLM call or blocked tool runs
+// forever and busyKey stays stuck. When the agent HAS its own budget, agentcore's
+// MaxDuration settlement (graceful turn-boundary drain with ReasonTimeout prompt
+// injection) must keep governing — a parent deadline here would degrade that
+// settlement into a hard abort, so the ctx is returned untouched. The named cause
+// renders a clean 「本轮对话超过墙钟上限已中止」 activity via captureRunSession;
+// the turn's busyKey defer clears busy either way.
+func chatTurnCappedCtx(ctx context.Context, budget, maxDuration time.Duration) (context.Context, context.CancelFunc) {
+	if budget <= 0 || maxDuration > 0 {
+		return ctx, func() {} // no-op cancel: caller's defer cancel(AbortChatTurnFinished) still works
+	}
+	capped, cancel := context.WithTimeoutCause(ctx, budget, agent.AbortChatTurnTimeout)
+	return capped, cancel
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the
