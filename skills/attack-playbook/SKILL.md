@@ -58,6 +58,13 @@ description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）
 | **业务逻辑** | 复杂业务流程（电商/金融/SAAS）：金额/状态机/兑换/审批/验证码 | logic-abuse |
 | **可组合证据** | 已有 ≥2 条互相独立的证据，单点不足以达成目标 | chain-attack |
 | **配置类缺陷** | 子域/CNAME 清单、30x 跳转、跨域 API、目录路径 | misconfig-exploit |
+| **NoSQL 注入** | JSON body 操作符形态（$ne/$gt/$regex）、Mongo 驱动错误回显、`[object Object]` 序列化痕迹 | nosql-injection |
+| **OAuth/OIDC** | /authorize /token 端点、redirect_uri/state/code 参数、第三方登录回调 | oauth-flow-abuse |
+| **密码重置** | forgot/reset 端点、重置链接 host 取自请求头（Host/X-Forwarded-Host） | password-reset-poisoning |
+| **原型污染** | __proto__/constructor 合并参数、qs 展开形态、JSON 深拷贝/合并接口 | prototype-pollution |
+| **请求走私** | 代理/网关+应用服务器前后端架构、CL 与 TE 处理差异、响应错位/超时/重复 | request-smuggling |
+| **WebSocket** | ws://wss:// 端点、聊天/通知/协同/行情实时功能、握手 Origin 校验缺失 | websocket-abuse |
+| **缓存欺骗** | 登录后敏感 GET 接口位于 CDN/缓存层后、可附加静态后缀 | cache-deception |
 
 一个端点可能同时命中多类信号（如 /api/user/avatar?url=…&file=…）——这通常是最优先路线。
 
