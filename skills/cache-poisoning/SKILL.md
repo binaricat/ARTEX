@@ -64,6 +64,7 @@ description: Web 缓存投毒（Web Cache Poisoning）与缓存欺骗（Cache De
 ## 完成定义
 
 - [ ] 缓存识别有头证据；非键输入清单有回显证明
+- [ ] 每个投毒结论都有**二次无头命中**记录（第一次回显不算投毒成立）
 - [ ] 投毒只在冷路径、自证标记、1 次写入；deception 只用自己的账号
 - [ ] 二次无头请求命中记录 + TTL/过期说明
 - [ ] report_finding 落地并绑 traffic_refs（或说明未绑定原因）
@@ -72,6 +73,7 @@ description: Web 缓存投毒（Web Cache Poisoning）与缓存欺骗（Cache De
 
 ## 脚本与门禁
 
+- scripts/cache_poison_probe.py：缓存存在 → 非键输入回显 → **二次无头命中**（真正的投毒证据）→ 不可缓存基线，四段判定。**复制到 OUTDIR 改**：低频路径、非键输入头名、标记串。
 - 以手写请求为主（头注入矩阵见 reference）；回连用 ssrf-exploit/scripts/callback_server.py。
 - 不对热路径投毒；单路径投毒次数 ≤3。
 - reference.md：头注入矩阵、键行为判别、deception 细节。

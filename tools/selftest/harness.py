@@ -5,7 +5,9 @@ harness.py [--base-port 18087]
 ARTEX 攻击技能族自证靶场回归：起 range + callback server，用技能自带检测脚本打靶，
 输出 PASS/FAIL 记分卡。stdlib only。用法：python tools/selftest/harness.py
 覆盖：技能 lint、SQLi 探测、IDOR 双账号、竞态 last-byte、上传矩阵解析、目录爆破、
-SSRF 回连、payload 生成器、靶场语义自检（命令注入/SSTI/JWT alg:none）。
+SSRF 回连、payload 生成器、靶场语义自检（命令注入/SSTI/JWT alg:none）、CSRF、支付链、
+会话生命周期、验证码、敏感信息泄露与 CORS、垂直越权、存储型 XSS、路径穿越、登录限流、
+DOM 型 XSS（静态判定）、点击劫持、GraphQL、pickle 反序列化可达、缓存投毒、组件管理端未授权。
 """
 import base64, hashlib, json, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request
 
@@ -34,7 +36,7 @@ FAMILY = ["attack-playbook", "injection-exploit", "ssrf-exploit", "authz-bypass"
           "graphql-exploit", "logic-abuse", "chain-attack", "misconfig-exploit",
           "request-smuggling", "oauth-flow-abuse", "nosql-injection",
           "prototype-pollution", "password-reset-poisoning", "cache-deception",
-          "websocket-abuse", "container-exploit", "cloud-cred-abuse"]
+          "websocket-abuse", "container-exploit", "cloud-cred-abuse", "csrf-exploit"]
 
 def lint_skills():
     bad = []
@@ -286,6 +288,237 @@ def test_cloud_cred():
     record("cred_probe(云凭据边界)", rc == 0 and hits >= 3 and not leaked,
            "hits=%d auth=%d leaked_token=%s" % (hits, len(auth_rows), leaked))
 
+# ---------- 20. CSRF (vulnerable + hardened baseline) ----------
+def test_csrf():
+    data = urllib.parse.urlencode({"user": "alice", "pass": "password123"}).encode()
+    req = urllib.request.Request(BASE + "/login", data=data)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        tok = json.loads(r.read()).get("token", "")
+    cookie = "token=" + tok
+    rc, out = run_script(os.path.join(SKILLS, "csrf-exploit", "scripts", "csrf_probe.py"),
+                         ["-u", BASE, "--cookie", cookie, "--path", "/api/profile",
+                          "--data", "email=pwn@evil.example", "--out", "out-csrf"])
+    rep = {}
+    try: rep = json.load(open("out-csrf/report.json", encoding="utf-8"))
+    except Exception: pass
+    findings = rep.get("findings", [])
+    hits = rep.get("hits", 0)
+    # 判别非恒真：对加固版端点，去 token 必须被拒（MISS）
+    rc2, out2 = run_script(os.path.join(SKILLS, "csrf-exploit", "scripts", "csrf_probe.py"),
+                           ["-u", BASE, "--cookie", cookie, "--path", "/api/profile/secure",
+                            "--data", "email=pwn@evil.example", "--success-re", "updated",
+                            "--out", "out-csrf-secure"])
+    rep2 = {}
+    try: rep2 = json.load(open("out-csrf-secure/report.json", encoding="utf-8"))
+    except Exception: pass
+    # 加固版：基线（无 token）就失败 → 探针返回 BASELINE-FAIL，即「无 token 不可用」= 防护生效
+    secured = rc2 == 2 or all(f.get("verdict") == "MISS" for f in rep2.get("findings", []))
+    record("csrf_probe(漏洞版命中 + 加固版拒绝)", rc == 0 and hits >= 4 and secured,
+           "hits=%d secured=%s" % (hits, secured))
+
+# ---------- 21. payment flow (vulnerable + hardened baseline) ----------
+def test_payment():
+    rc, out = run_script(os.path.join(SKILLS, "logic-abuse", "scripts", "payment_probe.py"),
+                         ["-u", BASE, "--out", "out-pay"])
+    rep = {}
+    try: rep = json.load(open("out-pay/report.json", encoding="utf-8"))
+    except Exception: pass
+    findings = rep.get("findings", [])
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 漏洞段 7 条（G/H1/H2 隐藏字段与改价、A 跳步、B 验签、C 金额、D 幂等）全中
+    # + 5 条基线（下单/H3/I/E/F）成立（共 12 条 HIT）→ 判别非恒真
+    record("payment_probe(改价/跳步/回调 + 加固基线)", rc == 0 and len(vuln) == 7 and hits == 12,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 22. session lifecycle ----------
+def test_session():
+    rc, out = run_script(os.path.join(SKILLS, "authz-bypass", "scripts", "session_probe.py"),
+                         ["-u", BASE, "--user", "bob", "--pass", "password123", "--out", "out-session"])
+    rep = {}
+    try: rep = json.load(open("out-session/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 3 条漏洞段（登出不吊销 / 改密不吊销 / Cookie 无 HttpOnly）+ 2 条加固基线
+    record("session_probe(登出/改密不吊销 + 加固基线)", rc == 0 and len(vuln) == 3 and hits == 5,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 23. captcha ----------
+def test_captcha():
+    rc, out = run_script(os.path.join(SKILLS, "brute-force", "scripts", "captcha_probe.py"),
+                         ["-u", BASE, "--out", "out-captcha"])
+    rep = {}
+    try: rep = json.load(open("out-captcha/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    record("captcha_probe(可重用/答案泄露/仅前端校验 + 一次性基线)", rc == 0 and len(vuln) == 3 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 24. information exposure + CORS ----------
+def test_exposure():
+    data = urllib.parse.urlencode({"user": "alice", "pass": "password123"}).encode()
+    with urllib.request.urlopen(urllib.request.Request(BASE + "/login", data=data), timeout=10) as r:
+        tok = json.loads(r.read()).get("token", "")
+    rc, out = run_script(os.path.join(SKILLS, "misconfig-exploit", "scripts", "exposure_probe.py"),
+                         ["-u", BASE, "--cookie", "token=" + tok, "--out", "out-exposure"])
+    rep = {}
+    try: rep = json.load(open("out-exposure/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    record("exposure_probe(多余字段/报错堆栈/备份文件/CORS + 加固基线)", rc == 0 and len(vuln) == 4 and hits == 6,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 25. vertical privilege escalation ----------
+def test_vertical_authz():
+    toks = {}
+    for u in ("alice", "bob"):
+        data = urllib.parse.urlencode({"user": u, "pass": "password123"}).encode()
+        with urllib.request.urlopen(urllib.request.Request(BASE + "/login", data=data), timeout=10) as r:
+            toks[u] = json.loads(r.read()).get("token", "")
+    # 漏洞版：普通用户 bob 调管理接口拿到用户清单
+    st, body = http_get(BASE + "/api/users", {"Cookie": "token=" + toks["bob"]})
+    leaked = st == 200 and len(json.loads(body or "{}").get("users", [])) >= 1
+    # 加固版：bob 必须 403（角色校验），管理员 alice 必须 200
+    st_b, _ = http_get(BASE + "/api/users/secure", {"Cookie": "token=" + toks["bob"]})
+    st_a, body_a = http_get(BASE + "/api/users/secure", {"Cookie": "token=" + toks["alice"]})
+    secured = st_b == 403 and st_a == 200
+    record("vertical_authz(普通用户调管理接口 + 角色校验基线)", leaked and secured,
+           "vuln_status=%d bob_secure=%d alice_secure=%d" % (st, st_b, st_a))
+
+# ---------- 26. stored XSS ----------
+def test_stored_xss():
+    rc, out = run_script(os.path.join(SKILLS, "xss-exploit", "scripts", "stored_xss_probe.py"),
+                         ["-u", BASE, "--out", "out-sxss"])
+    rep = {}
+    try: rep = json.load(open("out-sxss/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 2 条漏洞段（未转义输出 / 事件属性保留）+ 存储基线 + 转义基线
+    record("stored_xss_probe(评价存储型 XSS + 转义基线)", rc == 0 and len(vuln) == 2 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 27. path traversal ----------
+def test_traversal(rng_pid):
+    bait = "../range-secret-%d/db-config.ini" % rng_pid
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "traversal_probe.py"),
+                         ["-u", BASE, "--bait", bait, "--marker", "RANGE-DB", "--out", "out-trav"])
+    rep = {}
+    try: rep = json.load(open("out-trav/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 2 条漏洞段（编码变体到达 / 越界读到文件）+ 可用基线 + 加固拒绝基线
+    record("traversal_probe(路径穿越 + 目录限制基线)", rc == 0 and len(vuln) == 2 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 28. rate limiting ----------
+def test_ratelimit():
+    # 加固版限流窗口 60 秒：账号名带本次运行的后缀，避免连续两次回归在窗口内互相干扰
+    tag = "h%d" % int(time.time() * 1000)
+    rc, out = run_script(os.path.join(SKILLS, "brute-force", "scripts", "ratelimit_probe.py"),
+                         ["-u", BASE, "--known-user", "bob", "--user", tag, "--out", "out-rate"])
+    rep = {}
+    try: rep = json.load(open("out-rate/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 2 条漏洞段（无限速 / 账号可枚举）+ 相同响应基线 + 429 基线
+    record("ratelimit_probe(无限速/账号枚举 + 429 基线)", rc == 0 and len(vuln) == 2 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 29. DOM XSS (static) ----------
+def test_dom_xss():
+    rc, out = run_script(os.path.join(SKILLS, "xss-exploit", "scripts", "dom_xss_probe.py"),
+                         ["-u", BASE, "--out", "out-dom"])
+    rep = {}
+    try: rep = json.load(open("out-dom/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 反向对照：把加固版当被测页，M2 必须不命中（证明探针追踪的是数据流而非关键词）
+    rc2, out2 = run_script(os.path.join(SKILLS, "xss-exploit", "scripts", "dom_xss_probe.py"),
+                           ["-u", BASE, "--path", "/dom/search/secure",
+                            "--secure-path", "/dom/search/secure", "--out", "out-dom-neg"])
+    rep2 = {}
+    try: rep2 = json.load(open("out-dom-neg/report.json", encoding="utf-8"))
+    except Exception: pass
+    negative_ok = rc2 != 0 and not rep2.get("vulnerable_checks")
+    record("dom_xss_probe(数据流静态判定 + 安全写入基线 + 反向对照)", rc == 0 and len(vuln) == 1 and hits == 3 and negative_ok,
+           "hits=%d vulnerable=%s negative_ok=%s" % (hits, ",".join(vuln), negative_ok))
+
+# ---------- 30. clickjacking ----------
+def test_clickjack():
+    rc, out = run_script(os.path.join(SKILLS, "misconfig-exploit", "scripts", "clickjack_probe.py"),
+                         ["-u", BASE, "--paths", "/account/settings", "--out", "out-cj"])
+    rep = {}
+    try: rep = json.load(open("out-cj/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    record("clickjack_probe(无防嵌入头 + 可点击控件 + 防嵌入基线)", rc == 0 and len(vuln) == 2 and hits == 3,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 31. GraphQL ----------
+def test_graphql():
+    rc, out = run_script(os.path.join(SKILLS, "graphql-exploit", "scripts", "graphql_probe.py"),
+                         ["-u", BASE, "--out", "out-gql"])
+    rep = {}
+    try: rep = json.load(open("out-gql/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    spent = rep.get("requests_spent", 0)
+    # introspection / 字段建议 / 无凭据越权三段命中 + 加固基线；请求数必须在预算内
+    record("graphql_probe(introspection/字段建议/无凭据越权 + 加固基线)",
+           rc == 0 and len(vuln) == 3 and hits == 7 and spent <= 40,
+           "hits=%d vulnerable=%s requests=%d" % (hits, ",".join(vuln), spent))
+
+# ---------- 32. deserialization reachability ----------
+def test_deser():
+    rc, out = run_script(os.path.join(SKILLS, "deserialization-exploit", "scripts", "deser_probe.py"),
+                         ["-u", BASE, "--out", "out-deser"])
+    rep = {}
+    try: rep = json.load(open("out-deser/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 可达性由时间差证明（无害 sleep gadget）+ 加固基线立即拒绝
+    record("deser_probe(无害 gadget 时间差证明可达 + 加固基线)", rc == 0 and len(vuln) == 1 and hits == 3,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 33. cache poisoning ----------
+def test_cache_poison():
+    rc, out = run_script(os.path.join(SKILLS, "cache-poisoning", "scripts", "cache_poison_probe.py"),
+                         ["-u", BASE, "--out", "out-cache"])
+    rep = {}
+    try: rep = json.load(open("out-cache/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 非键输入回显 + 二次无头命中（真正的投毒证据）+ 不可缓存基线
+    record("cache_poison_probe(非键输入回显 + 二次无头命中 + 不可缓存基线)",
+           rc == 0 and len(vuln) == 2 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 34. component admin surface ----------
+def test_component():
+    rc, out = run_script(os.path.join(SKILLS, "component-exploit", "scripts", "component_probe.py"),
+                         ["-u", BASE, "--paths", "/actuator/env", "--out", "out-comp"])
+    rep = {}
+    try: rep = json.load(open("out-comp/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 读到真实凭据内容（C2/C3）+ 指纹确认 + 加固版 403；报告里敏感值必须已脱敏
+    leaked = "RANGE-DB-PASSWORD-SECRET" in json.dumps(rep, ensure_ascii=False)
+    record("component_probe(管理端读到真实凭据 + 403 基线)",
+           rc == 0 and len(vuln) == 2 and hits == 4 and not leaked,
+           "hits=%d vulnerable=%s leaked_secret=%s" % (hits, ",".join(vuln), leaked))
+
 def main():
     os.chdir(HERE)
     print("== ARTEX 攻击技能族自证靶场 ==")
@@ -327,6 +560,21 @@ def main():
         test_websocket()
         test_container()
         test_cloud_cred()
+        test_csrf()
+        test_payment()
+        test_session()
+        test_captcha()
+        test_exposure()
+        test_vertical_authz()
+        test_stored_xss()
+        test_traversal(rng.pid)
+        test_ratelimit()
+        test_dom_xss()
+        test_clickjack()
+        test_graphql()
+        test_deser()
+        test_cache_poison()
+        test_component()
     finally:
         rng.terminate(); cb.terminate(); smg.terminate(); wsr.terminate()
     passed = sum(1 for _, ok, _ in RESULTS if ok)

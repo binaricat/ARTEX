@@ -1,6 +1,6 @@
 ---
 name: attack-playbook
-description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）产出资产/端点后，用它把攻击面分类、组合成 2–3 条机理不同的路线，并路由到具体攻击技能（覆盖注入、越权、上传、SSRF、XSS、爆破、组件 N-day、反序列化、竞态、缓存投毒、GraphQL、业务逻辑，证据可组合时转 chain-attack 编排利用链）。不确定该用哪个攻击技能、或任务开局需要从资产库铺路线时，加载本技能。
+description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）产出资产/端点后，用它把攻击面分类、组合成 2–3 条机理不同的路线，并路由到具体攻击技能（覆盖注入、路径穿越、越权、会话生命周期、上传、SSRF、XSS、爆破/限流/撞库/验证码、CSRF、组件 N-day、反序列化、竞态、缓存投毒、GraphQL、业务逻辑与支付链、敏感信息泄露，证据可组合时转 chain-attack 编排利用链）。不确定该用哪个攻击技能、或任务开局需要从资产库铺路线时，加载本技能。
 ---
 
 # 攻击总纲（Attack Playbook）
@@ -45,19 +45,22 @@ description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）
 | 攻击面 | 信号（在资产/流量里找什么） | 承接技能 |
 |---|---|---|
 | **注入类** | 参数值回显进 SQL 错误、查询结果排序/过滤位；模板渲染痕迹（{{7*7}}）；命令执行回显或时间差 | injection-exploit |
-| **认证/授权** | 带 id/uid/orderId/userId 的已认证端点；多角色/多租户；JWT/自签 session；管理端点在前端路由泄露 | authz-bypass |
+| **路径穿越** | 带 file/path/name/doc/filename 参数且返回文件内容的接口：下载附件、预览原图、导出对账单、读取配置 | injection-exploit（路径穿越专项） |
+| **认证/授权** | 带 id/uid/orderId/userId 的已认证端点；多角色/多租户；JWT/自签 session；管理端点在前端路由泄露；登录/登出/改密接口 | authz-bypass |
 | **文件上传** | upload/import/attach/avatar 端点、multipart 请求、文件类型提示 | file-upload-exploit |
 | **SSRF** | url/fetch/proxy/imageUrl/webhook/callback 类参数、HTML 转 PDF、导入远程文件 | ssrf-exploit |
-| **XSS** | 输入值回显进 HTML/属性/JS 上下文；富文本/评论/昵称类存储点 | xss-exploit |
-| **认证暴力面** | 登录/注册/找回/验证码端点；无目录清单；接口参数枚举盲区 | brute-force |
+| **XSS** | 输入值回显进 HTML/属性/JS 上下文；富文本/评论/昵称/评价/晒单/私信类存储点（存储型：该字段出现的所有页面）；页面脚本读取 location.hash/search 后写入 innerHTML（DOM 型） | xss-exploit |
+| **认证暴力面** | 登录/注册/找回/验证码端点；无目录清单；接口参数枚举盲区；登录失败是否有次数限制、对存在与不存在的账号响应是否一致 | brute-force |
 | **已知组件/中间件** | 指纹资产（组件+版本）、管理后台路径（/druid /nacos /actuator /jenkins）、特征响应头/Cookie | component-exploit |
 | **反序列化** | rememberMe/ViewState、aced0005(rO0AB)/O:/gASV 序列化痕迹 | deserialization-exploit |
 | **竞态** | 兑换/提现/领取/投票/库存等「先查后写」的有状态写端点 | race-condition |
 | **缓存** | Age/X-Cache 等 CDN/代理指纹；输入回显进可缓存响应 | cache-poisoning |
 | **GraphQL** | /graphql /graphiql 端点、query/variables 请求形态 | graphql-exploit |
 | **业务逻辑** | 复杂业务流程（电商/金融/SAAS）：金额/状态机/兑换/审批/验证码 | logic-abuse |
+| **支付链** | 下单/结算页（隐藏价格字段、下单请求携带金额）/支付状态查询/回调通知（notify/webhook）/成功页/发货/卡密接口 | logic-abuse（支付专章 P0–P5） |
+| **CSRF** | 基于 Cookie 会话的写端点（改密/改绑/下单/转账/地址）；Set-Cookie 无 SameSite；请求含 csrf_token 字段 | csrf-exploit |
 | **可组合证据** | 已有 ≥2 条互相独立的证据，单点不足以达成目标 | chain-attack |
-| **配置类缺陷** | 子域/CNAME 清单、30x 跳转、跨域 API、目录路径 | misconfig-exploit |
+| **配置类缺陷 / 信息泄露** | 子域/CNAME 清单、30x 跳转、跨域 API、目录路径；登录后接口响应字段偏多（含 password_hash 类字段）；报错页带堆栈；Web 目录下的备份文件名；含敏感按钮的页面缺少 X-Frame-Options / frame-ancestors | misconfig-exploit |
 | **NoSQL 注入** | JSON body 操作符形态（$ne/$gt/$regex）、Mongo 驱动错误回显、`[object Object]` 序列化痕迹 | nosql-injection |
 | **OAuth/OIDC** | /authorize /token 端点、redirect_uri/state/code 参数、第三方登录回调 | oauth-flow-abuse |
 | **密码重置** | forgot/reset 端点、重置链接 host 取自请求头（Host/X-Forwarded-Host） | password-reset-poisoning |

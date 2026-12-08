@@ -25,8 +25,33 @@ ARTEX 攻击技能族自证靶场 —— 故意含漏洞的教学用目标，std
   /version /api /api/v1/*  容器/编排面（k8s 匿名可读；/api/v1/secrets 403 RBAC 基线）
   /containers/json /v2/keys/ /pods  Docker API / etcd v2 / kubelet 未授权只读 mock
   /cloud-cred/*      云凭据 mock（whoami/list-buckets/list-instances，Bearer token 校验）
+  POST /api/profile  CSRF（Cookie 会话写端点：无 token、不校验 Origin、Cookie 无 SameSite）
+  POST /api/profile/secure  CSRF 加固版（要求 X-CSRF-Token 且校验 Origin）→ 探针必须判安全
+  /shop/*            支付流程（结算页 / 下单漏洞版与加固版 / 支付状态 / 回调 / 成功页 / 模拟支付平台）
+                     结算页隐藏价格字段；/shop/order 信任客户端 price 与负数 qty；回调接口无签名校验、
+                     不核对金额；成功页不复查支付状态；已支付订单重复回调再次发货
+  /auth/logout /auth/password  会话生命周期（漏洞版：登出/改密后旧 token 仍有效；/secure 加固版吊销）
+  POST /login-secure 下发 HttpOnly + SameSite=Lax + Secure 的会话 Cookie（对照 /login 的无保护 Cookie）
+  /captcha/*         验证码（/new 签发；/verify 漏洞版可重用且不绑定会话；/secure 一次性；
+                     /leaky 响应里直接返回答案；/client-only 只做前端校验）
+  /api/me            敏感信息泄露（响应多返回 password_hash 与内部 note；/clean 加固版只返回必要字段）
+  /debug/error       报错页泄露堆栈与路径；/backup.zip.bak 备份文件；/api/users 管理接口（普通 token 可调 = 垂直越权）
+  /api/cors          CORS 配置错误（反射 Origin + Allow-Credentials；/secure 固定白名单）
+  /reviews + /product/reviews  存储型 XSS（评价内容原样进商品页；/secure 转义输出）
+  /download?file=    路径穿越（漏洞版直接拼接路径可读到存储目录之外的诱饵文件；/secure 限制在目录内）
+  /api/login-limit   接口限流（漏洞版无限速；/secure 按账号 + IP 滑动窗口限速，超限返回 429）
+  /dom/search        DOM 型 XSS（页面脚本把地址栏参数直接写进 innerHTML；/secure 用 textContent 安全写入）
+  /account/settings  点击劫持（漏洞版无防嵌入响应头，页面含可被诱骗点击的按钮；/secure 下发 X-Frame-Options: DENY
+                     与 CSP frame-ancestors 'none'）
+  /graphql           GraphQL（漏洞版：introspection 开启、字段建议、别名批量、无凭据可查他人订单；
+                     /graphql/secure：introspection 关闭、鉴权生效）
+  /deserialize       Python pickle 反序列化（漏洞版：真的反序列化并执行无.Sleep 的无害 gadget；
+                     /deserialize/secure：拒绝非白名单格式）
+  /cache/page        缓存投毒（漏洞版：缓存键只看路径、忽略 X-Forwarded-Host，非键输入回显进被缓存的响应；
+                     /cache/page/secure：响应不可缓存）
+  /actuator/env     组件管理端未授权（漏洞版：读到含密钥的环境变量；/secure：403）
 """
-import argparse, hashlib, hmac, html, json, base64, os, re, shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request
+import argparse, hashlib, hmac, html, json, base64, os, pickle, re, shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 JWT_SECRET = b"range-secret"
@@ -50,14 +75,92 @@ STORED_PROFILES = {}                   # user -> nick（二阶注入的存储位
 EMAILS = {"alice": "alice@corp.test", "admin": "root@corp.test"}  # 缓存欺骗的"私有数据"
 MOCK_CRED = "mock-cred-token-12345678"  # 云凭据 mock 的有效 token（经 Bearer 头校验）
 
+# ---- CSRF / 支付流程靶场数据 ----
+CSRF_SECRET = "range-csrf-secret"            # 加固版端点的 token 种子（按会话派生）
+CSRF_TOKENS = {}                             # user -> token
+SHOP_ORDERS = {}                             # order_id -> dict（金额/状态/卡密）
+SHOP_SEQ = [3000]
+SHOP_LOCK = threading.Lock()
+PAY_GATEWAY_KEY = "range-gateway-key"        # 支付平台回调签名密钥（漏洞版接口不校验）
+CARD_KEYS = {"card-demo-1": "CARD-AAAA-1111", "card-demo-2": "CARD-BBBB-2222"}
+
+# ---- 会话生命周期 / 验证码 / 信息泄露 / 垂直越权 / CORS 靶场数据 ----
+# 会话版本号：签发 token 时写入 claims["v"]。加固版接口比对版本，登出/改密时递增 → 旧 token 失效。
+SESSION_VERSION = {u: 1 for u in USERS}
+REVOKED_SECURE = set()                # 加固版登出后进入黑名单的 token
+USER_PASSWORDS = dict(USERS)          # 可被 /auth/password 修改的密码表
+CAPTCHAS = {}                         # captcha_id -> answer
+CAPTCHA_USED = set()                  # 加固版：已用过的 captcha_id
+ROLES = {"alice": "admin", "bob": "user"}   # 垂直越权：bob 是普通用户，但 /api/users 不校验角色
+
+# ---- 存储型 XSS / 路径穿越 / 限流 靶场数据 ----
+REVIEWS = []                            # 存储型 XSS 的存储位：商品评价原样保存、原样输出
+FILES_ROOT = os.path.join(tempfile.gettempdir(), "range-files-" + str(os.getpid()))   # /download 的根目录
+FILES_BAIT_DIR = os.path.join(FILES_ROOT, "..", "range-secret-" + str(os.getpid()))    # 穿越目标：根目录之外的同级诱饵目录
+RATE_LIMIT = {}                         # 限流：键 -> [时间戳...]（/api/login-limit/secure 使用）
+RATE_LIMIT_MAX = 5                      # 加固版：每账号 60 秒内最多 5 次失败
+RATE_LIMIT_WINDOW = 60.0
+RATE_LOCK = threading.Lock()
+
+# ---- GraphQL / 反序列化 / 缓存投毒 / 组件管理端 靶场数据 ----
+GQL_SCHEMA = {
+    "types": [
+        {"name": "User", "fields": ["id", "username", "email", "role", "passwordHash"]},
+        {"name": "Order", "fields": ["id", "item", "secret", "owner"]},
+        {"name": "Query", "fields": ["user", "order", "orders"]},
+    ]
+}
+GQL_FIELDS = {"user": ["id", "username", "email", "role", "passwordHash"],
+              "order": ["id", "item", "secret", "owner"]}
+GQL_SUGGEST = {"nott": "nickname", "emial": "email", "oder": "order"}   # 拼错时的字段建议
+CACHE_STORE = {}          # 假缓存：path -> body（漏洞版忽略请求头，缓存键只有路径）
+CACHE_MARK = "cbpoison42"
+
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def b64u_dec(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
-def issue_jwt(user):
+def issue_jwt(user, versioned=False):
     header = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64u(json.dumps({"user": user, "role": "user", "exp": int(time.time()) + 3600}).encode())
+    claims = {"user": user, "role": "user", "exp": int(time.time()) + 3600}
+    if versioned:
+        claims["v"] = SESSION_VERSION.get(user, 1)   # 加固版：绑定会话版本，改密/登出后可吊销
+    payload = b64u(json.dumps(claims).encode())
     sig = b64u(hmac.new(JWT_SECRET, (header + "." + payload).encode(), hashlib.sha256).digest())
     return header + "." + payload + "." + sig
+
+def claims_user(token):
+    # 不验签地取出 token 里的用户名（仅用于吊销时定位会话版本）
+    try:
+        return json.loads(b64u_dec(token.split(".")[1])).get("user", "")
+    except Exception:
+        return ""
+
+def check_jwt_secure(token):
+    # 加固版验签：签名必须有效；token 带版本号（/login-secure 签发）时再比对会话版本与黑名单。
+    # 旧式 token（/login 签发，无 v）只验签——这样角色校验、字段裁剪等加固点能被独立验证，
+    # 不会因为 token 形态不同而全部退化成 401。
+    claims, err = check_jwt(token)
+    if err or not claims:
+        return None, err or "bad token"
+    if "v" in claims:
+        if token in REVOKED_SECURE:
+            return None, "token revoked"
+        if claims["v"] != SESSION_VERSION.get(claims["user"]):
+            return None, "stale session"
+    return claims, None
+
+def csrf_token_for(user):
+    # 加固版端点：token 按用户派生，一次签发可复用（模拟会话级 token）
+    tok = CSRF_TOKENS.get(user)
+    if not tok:
+        tok = hmac.new(CSRF_SECRET.encode(), user.encode(), hashlib.sha256).hexdigest()[:16]
+        CSRF_TOKENS[user] = tok
+    return tok
+
+def pay_sign(order_id, amount, status):
+    # 支付平台的回调签名（HMAC）；只有持有 PAY_GATEWAY_KEY 的一方能生成
+    return hmac.new(PAY_GATEWAY_KEY.encode(), ("%s|%s|%s" % (order_id, amount, status)).encode(),
+                    hashlib.sha256).hexdigest()[:32]
 
 def check_jwt(token):
     # 返回 (claims, err)；漏洞点：alg=none 时不验签直接信任 payload
@@ -110,6 +213,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def json(self, code, obj):
         self.reply(code, json.dumps(obj, ensure_ascii=False))
+
+    def json_setcookie(self, code, obj, cookie):
+        # 下发会话 Cookie（刻意不带 SameSite，供 CSRF 探针判定跨站可达性）
+        self.reply(code, json.dumps(obj, ensure_ascii=False), extra={"Set-Cookie": cookie})
 
     def body_str(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
@@ -270,6 +377,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, {"instances": ["i-bp1mock123abc"]})
             else:
                 self.json(404, {"error": "no such endpoint"})
+        elif path == "/api/csrf-token":
+            # 加固版端点的 token 签发：需登录
+            claims, err = check_jwt(self.cookie_token() or "")
+            if err or not claims:
+                self.json(401, {"error": "auth required"}); return
+            self.json(200, {"csrf_token": csrf_token_for(claims["user"])})
+        elif (path.startswith("/captcha/") or path.startswith("/auth/") or path.startswith("/api/cors")
+              or path.startswith("/product/reviews") or path.startswith("/download")
+              or path in ("/api/me", "/api/me/clean", "/api/users", "/api/users/secure",
+                          "/debug/error", "/backup.zip.bak")):
+            self.misc_get(path, q)
+        elif path.startswith("/dom/") or path.startswith("/account/"):
+            self.client_side_get(path)
+        elif path in ("/graphql", "/graphql/secure"):
+            self.graphql_get(path, q)
+        elif path.startswith("/cache/page"):
+            self.cache_get(path)
+        elif path.startswith("/actuator/env"):
+            self.actuator_get(path)
+        elif path.startswith("/shop/"):
+            self.shop_get(path, q)
         elif path.startswith("/up/"):
             name = os.path.basename(urllib.parse.unquote(path[len("/up/"):]))
             fp = os.path.join(UPDIR, name)
@@ -286,6 +414,316 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404, "the page you requested does not exist here" * 3, "text/plain; charset=utf-8")
 
+    # ---------- shop（支付流程）GET ----------
+    def shop_get(self, path, q):
+        sub = path[len("/shop/"):]
+        if sub == "status":
+            # 漏洞①（前端信任）：支付状态由前端轮询这个接口决定是否展示结果，
+            # 本身返回真实状态；但 /shop/success 不复查它（见下）
+            oid = (q.get("order_id") or [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            self.json(200, {"order_id": oid, "paid": o["status"] == "paid", "status": o["status"]})
+        elif sub == "success":
+            # 漏洞②（步骤跳过）：成功页只按 order_id 取内容，不复查支付状态
+            oid = (q.get("order_id") or [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            self.json(200, {"order_id": oid, "status": o["status"], "card_key": o["card_key"],
+                            "note": "rendered without re-checking payment"})
+        elif sub == "status/secure":
+            # 加固版支付状态：未支付订单不返回任何履约内容，且响应带 no-store（不被本地覆盖以外的方式缓存）
+            oid = (q.get("order_id") or [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            paid = o["status"] == "paid"
+            self.json(200, {"order_id": oid, "paid": paid, "status": o["status"],
+                            "card_key": o["card_key"] if paid else None})
+        elif sub == "checkout":
+            # 结算页：价格和数量放在隐藏字段里，前端把它们原样提交给 /shop/order
+            # （练习「Elements 面板改隐藏字段 → 结算金额是否变化」）
+            sku = (q.get("sku") or ["card-year"])[0]
+            price = {"card-week": 10, "card-year": 500}.get(sku, 500)
+            page = ("<!doctype html><meta charset=utf-8><title>结算</title>"
+                    "<h1>结算页</h1><p>商品：%s　单价：%s 元</p>"
+                    "<form method=POST action=/shop/order>"
+                    "<input type=hidden name=sku value='%s'>"
+                    "<input type=hidden name=price value='%s'>"
+                    "<label>数量 <input name=qty value=1></label>"
+                    "<button>去结算</button></form>" % (html.escape(sku), price, html.escape(sku), price))
+            self.reply(200, page, "text/html; charset=utf-8")
+        else:
+            self.json(404, {"error": "no such shop endpoint"})
+
+    # ---------- GraphQL（迷你实现：introspection / 字段建议 / 别名批量 / 鉴权） ----------
+    def graphql_exec(self, query, variables, secure):
+        """执行一条 GraphQL 查询。漏洞版与加固版的差别只有两处：
+        漏洞版：introspection 开着、Order 类查询不校验身份与归属；
+        加固版：introspection 关闭、Order 类查询必须带有效 token 且只能读自己的订单。"""
+        q = query or ""
+        errs = []
+        # __typename：最小可用性探针
+        if re.search(r"__typename", q):
+            return {"data": {"__typename": "Query"}}, errs
+        # introspection
+        if re.search(r"__schema", q):
+            if secure:
+                errs.append({"message": "introspection is disabled"})
+                return {"errors": errs}, errs
+            return {"data": {"__schema": GQL_SCHEMA}}, errs
+        # 字段建议：请求不存在的字段时给 Did you mean
+        for wrong, right in GQL_SUGGEST.items():
+            if re.search(r"\b%s\b" % wrong, q):
+                errs.append({"message": "Cannot query field \"%s\" on type \"Query\". Did you mean \"%s\"?" % (wrong, right)})
+                return {"errors": errs}, errs
+        # 别名批量：a: user(id:1) b: user(id:2)
+        data = {}
+        for alias, typ, ident in re.findall(r"(\w+)\s*:\s*(user|order)\s*\(\s*id\s*:\s*(\d+)\s*\)", q):
+            if typ == "user":
+                data[alias] = {"__typename": "User", "id": int(ident),
+                               "username": "user%s" % ident, "email": "user%s@corp.test" % ident,
+                               "role": "user", "passwordHash": "md5-%s" % ident}
+            else:
+                if secure:
+                    claims, err = check_jwt(self.cookie_token() or "")
+                    if err or not claims:
+                        errs.append({"message": "unauthorized"})
+                        return {"errors": errs}, errs
+                    o = ORDERS.get(int(ident))
+                    if not o or o["owner"] != claims["user"]:
+                        errs.append({"message": "forbidden"})
+                        return {"errors": errs}, errs
+                    data[alias] = {"__typename": "Order", "id": int(ident), "item": o["item"],
+                                   "secret": o["secret"], "owner": o["owner"]}
+                else:
+                    # 漏洞：无凭据即可读任意订单（水平越权）
+                    o = ORDERS.get(int(ident))
+                    if o:
+                        data[alias] = {"__typename": "Order", "id": int(ident), "item": o["item"],
+                                       "secret": o["secret"], "owner": o["owner"]}
+        # 无别名的简单查询
+        if not data:
+            m = re.search(r"\b(user|order)\s*\(\s*id\s*:\s*(\d+)\s*\)", q)
+            if m:
+                ident = int(m.group(2))
+                if m.group(1) == "user":
+                    data[m.group(1)] = {"__typename": "User", "id": ident,
+                                        "username": "user%s" % ident, "email": "user%s@corp.test" % ident,
+                                        "role": "user", "passwordHash": "md5-%s" % ident}
+                else:
+                    if secure:
+                        claims, err = check_jwt(self.cookie_token() or "")
+                        if err or not claims:
+                            errs.append({"message": "unauthorized"})
+                            return {"errors": errs}, errs
+                        o = ORDERS.get(ident)
+                        if not o or o["owner"] != claims["user"]:
+                            errs.append({"message": "forbidden"})
+                            return {"errors": errs}, errs
+                    else:
+                        o = ORDERS.get(ident)
+                    if o:
+                        data[m.group(1)] = {"__typename": "Order", "id": ident, "item": o["item"],
+                                            "secret": o["secret"], "owner": o["owner"]}
+        if not data and not errs:
+            errs.append({"message": "Cannot query field on type \"Query\"."})
+        return ({"data": data, "errors": errs} if errs and not data else {"data": data}), errs
+
+    def graphql_get(self, path, q):
+        secure = path.endswith("/secure")
+        query = (q.get("query") or [""])[0]
+        variables = {}
+        if q.get("variables"):
+            try:
+                variables = json.loads(q["variables"][0])
+            except Exception:
+                variables = {}
+        data, errs = self.graphql_exec(query, variables, secure)
+        self.json(200, data)
+
+    # ---------- 缓存投毒（缓存键忽略请求头） ----------
+    def cache_get(self, path):
+        secure = path.endswith("/secure")
+        # 非键输入：X-Forwarded-Host 不进缓存键，漏洞版会把它回显进页面
+        xfh = self.headers.get("X-Forwarded-Host", "")
+        if secure:
+            # 加固：响应不可被缓存，且不回显该头
+            body = "<html><body>host=%s</body></html>" % (self.headers.get("Host", "") or "")
+            self.reply(200, body, "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+            return
+        key = "/cache/page"
+        # 漏洞语义：缓存键只有路径（忽略请求头），而源站在处理请求时会回显非键输入。
+        # 因此「带非键输入的请求」会用带标记的内容重新生成并覆盖缓存条目 —— 这正是投毒的效果：
+        # 之后任何不带该头的访客拿到的都是被污染的版本。
+        body = "<html><body>host=%s</body></html>" % (xfh or "default.local")
+        if xfh:
+            CACHE_STORE[key] = body
+            self.reply(200, body, "text/html; charset=utf-8",
+                       {"Cache-Control": "public, max-age=300", "X-Cache": "MISS", "Age": "0"})
+            return
+        if key in CACHE_STORE:
+            # 命中缓存：返回之前被投毒的正文（连同 Age 头，证明是缓存里的内容）
+            self.reply(200, CACHE_STORE[key], "text/html; charset=utf-8",
+                       {"Cache-Control": "public, max-age=300", "X-Cache": "HIT", "Age": "42"})
+            return
+        CACHE_STORE[key] = body
+        self.reply(200, body, "text/html; charset=utf-8",
+                   {"Cache-Control": "public, max-age=300", "X-Cache": "MISS", "Age": "0"})
+
+    # ---------- 组件管理端未授权（actuator 风格） ----------
+    def actuator_get(self, path):
+        secure = path.endswith("/secure")
+        if secure:
+            self.json(403, {"error": "Forbidden", "message": "actuator endpoints are restricted"})
+            return
+        # 漏洞：未授权读到环境变量（含数据库密码）
+        props = {
+            "java.version": "17.0.9",
+            "DB_URL": "jdbc:mysql://10.0.0.5:3306/shop",
+            "DB_PASSWORD": "RANGE-DB-PASSWORD-SECRET",
+            "REDIS_PASSWORD": "RANGE-REDIS-SECRET",
+        }
+        self.json(200, {"activeProfiles": ["prod"],
+                        "propertySources": [{"name": "systemProperties", "properties": props}]})
+
+    # ---------- DOM 型 XSS / 点击劫持（GET，返回 HTML 页面） ----------
+    def client_side_get(self, path):
+        if path.startswith("/dom/search"):
+            secure = path.endswith("/secure")
+            # 两版的页面逻辑相同：读取地址栏里的 q 参数，把「搜索词」显示在结果区。
+            # 漏洞版用 innerHTML 直接写入（q 里的 HTML 会被浏览器解析执行）；
+            # 加固版用 textContent（q 永远只作为文字显示）。
+            js = ("document.getElementById('kw').textContent = kw;"
+                  if secure else
+                  "document.getElementById('kw').innerHTML = '结果：' + kw;")
+            page = ("<!doctype html><meta charset=utf-8><title>搜索</title>"
+                    "<h1>商品搜索</h1><div id=kw></div><ul id=list></ul>"
+                    "<script>"
+                    "var kw = new URLSearchParams(location.search).get('q') || '';"
+                    + js +
+                    "</script>")
+            self.reply(200, page, "text/html; charset=utf-8")
+        elif path.startswith("/account/settings"):
+            secure = path.endswith("/secure")
+            extra = {}
+            if secure:
+                # 加固：两道防嵌入响应头。CSP frame-ancestors 是现代浏览器的标准做法，X-Frame-Options 兼容旧浏览器。
+                extra = {"X-Frame-Options": "DENY",
+                         "Content-Security-Policy": "frame-ancestors 'none'"}
+            page = ("<!doctype html><meta charset=utf-8><title>账户设置</title>"
+                    "<h1>账户设置</h1>"
+                    "<button onclick=\"this.textContent='已绑定';this.disabled=true\">绑定手机号（一键完成）</button>")
+            self.reply(200, page, "text/html; charset=utf-8", extra)
+        else:
+            self.json(404, {"error": "no such endpoint"})
+
+    # ---------- 会话 / 验证码 / 信息泄露 / 越权 / CORS（GET） ----------
+    def misc_get(self, path, q):
+        token = self.cookie_token() or self.headers.get("Authorization", "").replace("Bearer ", "") or ""
+        if path == "/captcha/new":
+            cid, ans = "cap-%d" % (len(CAPTCHAS) + 1), "%04d" % ((len(CAPTCHAS) * 37) % 10000)
+            CAPTCHAS[cid] = ans
+            self.json(200, {"captcha_id": cid, "image": "(svg " + cid + ")"})
+        elif path == "/captcha/leaky":
+            # 漏洞：响应里直接把答案返回（常见于前端比对答案的实现）
+            cid, ans = "leak-%d" % (len(CAPTCHAS) + 1), "%04d" % ((len(CAPTCHAS) * 53) % 10000)
+            CAPTCHAS[cid] = ans
+            self.json(200, {"captcha_id": cid, "image": "(svg)", "answer": ans})
+        elif path == "/auth/secure/me":
+            claims, err = check_jwt_secure(token)
+            if err or not claims:
+                self.json(401, {"error": err or "auth required"}); return
+            self.json(200, {"user": claims["user"]})
+        elif path == "/api/me":
+            # 漏洞：接口返回了超出需要的字段（密码哈希、内部备注）
+            claims, err = check_jwt(token)
+            if err or not claims:
+                self.json(401, {"error": "auth required"}); return
+            self.json(200, {"user": claims["user"], "email": EMAILS.get(claims["user"], ""),
+                            "password_hash": hashlib.md5(USER_PASSWORDS.get(claims["user"], "").encode()).hexdigest(),
+                            "internal_note": "vip-tier-3, manual-review-flag"})
+        elif path == "/api/me/clean":
+            claims, err = check_jwt_secure(token)
+            if err or not claims:
+                self.json(401, {"error": err or "auth required"}); return
+            self.json(200, {"user": claims["user"], "email": EMAILS.get(claims["user"], "")})
+        elif path == "/debug/error":
+            # 漏洞：报错页把堆栈、文件路径、框架版本直接返回
+            self.reply(500, "Traceback (most recent call last):\n  File \"/srv/shop/app/controllers/order.py\", line 88, in create\n"
+                            "    total = qty * price\nTypeError: unsupported operand type(s)\n"
+                            "Framework: ShopFramework 2.3.1 / Python 3.8.10", "text/plain; charset=utf-8")
+        elif path == "/backup.zip.bak":
+            # 漏洞：备份文件留在 Web 目录可直接下载（内容为模拟数据）
+            self.reply(200, "-- mock dump --\nINSERT INTO users VALUES ('alice','5f4dcc3b5aa765d61d8327deb882cf99');\n"
+                            "INSERT INTO config VALUES ('pay_key','range-gateway-key');\n",
+                       "application/octet-stream")
+        elif path == "/api/users":
+            # 漏洞：管理接口只校验「已登录」，不校验角色 → 普通用户 bob 也能调（垂直越权）
+            claims, err = check_jwt(token)
+            if err or not claims:
+                self.json(401, {"error": "auth required"}); return
+            self.json(200, {"users": [{"user": u, "role": ROLES.get(u, "user")} for u in sorted(ROLES)]})
+        elif path == "/api/users/secure":
+            claims, err = check_jwt_secure(token)
+            if err or not claims:
+                self.json(401, {"error": err or "auth required"}); return
+            if claims["user"] not in ROLES or ROLES[claims["user"]] != "admin":
+                self.json(403, {"error": "admin only"}); return
+            self.json(200, {"users": [{"user": u, "role": r} for u, r in sorted(ROLES.items())]})
+        elif path == "/api/cors":
+            # 漏洞：反射任意 Origin 且允许携带凭据 → 第三方页面可读取登录用户的数据
+            origin = self.headers.get("Origin", "")
+            extra = {}
+            if origin:
+                extra = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
+                         "Vary": "Origin"}
+            self.reply(200, json.dumps({"user": "alice", "email": EMAILS.get("alice", ""), "orders": [1001]}),
+                       extra=extra)
+        elif path == "/api/cors/secure":
+            # 加固版：固定白名单，不在白名单的 Origin 不下发 CORS 头
+            origin = self.headers.get("Origin", "")
+            extra = {}
+            if origin in ("http://127.0.0.1:%d" % self.server.server_address[1], "https://shop.example"):
+                extra = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+            self.reply(200, json.dumps({"user": "alice"}), extra=extra)
+        elif path.startswith("/product/reviews"):
+            secure = path.endswith("/secure")
+            items = []
+            for r in REVIEWS[-20:]:
+                if secure:
+                    items.append("<li>" + html.escape(r["author"]) + "：" + html.escape(r["text"]) + "</li>")  # 加固：输出前转义
+                else:
+                    items.append("<li>" + r["author"] + "：" + r["text"] + "</li>")                        # 漏洞：原样拼接进 HTML
+            page = ("<!doctype html><meta charset=utf-8><title>商品评价</title><h1>商品评价</h1><ul>"
+                    + "".join(items) + "</ul>")
+            self.reply(200, page, "text/html; charset=utf-8")
+        elif path.startswith("/download"):
+            name = (q.get("file") or [""])[0]
+            secure = path.endswith("/secure")
+            if secure:
+                # 加固：先规范化，再确认解析后的绝对路径仍在根目录内
+                fp = os.path.realpath(os.path.join(FILES_ROOT, name))
+                if not fp.startswith(os.path.realpath(FILES_ROOT) + os.sep):
+                    self.json(403, {"error": "path outside root"}); return
+            else:
+                # 漏洞：直接拼接，../ 不做任何处理。
+                # 靶场沙箱：只放行本进程自建的「根目录」与「同级诱饵目录」，其他真实文件一律 404——
+                # 漏洞语义（../ 越出根目录读到诱饵配置）保留，但不会读到系统上的任何真实文件。
+                fp = os.path.join(FILES_ROOT, name)
+                real = os.path.realpath(fp)
+                allowed = (os.path.realpath(FILES_ROOT) + os.sep, os.path.realpath(FILES_BAIT_DIR) + os.sep)
+                if not any(real.startswith(a) for a in allowed):
+                    self.json(404, {"error": "not found"}); return
+            if not os.path.isfile(fp):
+                self.json(404, {"error": "not found"}); return
+            with open(fp, encoding="utf-8", errors="ignore") as f:
+                self.reply(200, f.read(), "text/plain; charset=utf-8")
+        else:
+            self.json(404, {"error": "no such endpoint"})
+
     def do_POST(self):
         pr = urllib.parse.urlparse(self.path)
         if pr.path == "/login":
@@ -296,8 +734,108 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(400, {"error": "bad body"}); return
             if USERS.get(user) == pwd:
                 self.json(200, {"token": issue_jwt(user), "user": user})
+            elif user not in USERS:
+                # 漏洞：对不存在的账号返回不同文案 → 可枚举有效账号（为撞库提供目标清单）
+                self.json(401, {"error": "user not found"})
             else:
                 self.json(401, {"error": "bad credentials"})
+        elif pr.path == "/login-secure":
+            # 加固版登录：会话 Cookie 带 HttpOnly + SameSite=Lax，token 绑定会话版本
+            form = urllib.parse.parse_qs(self.body_str())
+            user, pwd = form.get("user", [""])[0], form.get("pass", [""])[0]
+            if USER_PASSWORDS.get(user) != pwd:
+                self.json(401, {"error": "bad credentials"}); return
+            tok = issue_jwt(user, versioned=True)
+            self.reply(200, json.dumps({"token": tok, "user": user}),
+                       extra={"Set-Cookie": "token=" + tok + "; Path=/; HttpOnly; SameSite=Lax; Secure"})
+        elif pr.path == "/auth/logout":
+            # 漏洞：登出只回成功，不吊销 token（旧 token 继续有效到过期）
+            self.json(200, {"logged_out": True})
+        elif pr.path == "/auth/logout/secure":
+            token = self.cookie_token() or self.headers.get("Authorization", "").replace("Bearer ", "") or ""
+            REVOKED_SECURE.add(token)
+            SESSION_VERSION[claims_user(token)] = SESSION_VERSION.get(claims_user(token), 1) + 1
+            self.json(200, {"logged_out": True, "revoked": True})
+        elif pr.path == "/auth/password":
+            form = urllib.parse.parse_qs(self.body_str())
+            user, old, new = (form.get("user", [""])[0], form.get("old", [""])[0], form.get("new", [""])[0])
+            if USER_PASSWORDS.get(user) != old:
+                self.json(401, {"error": "wrong password"}); return
+            USER_PASSWORDS[user] = new
+            self.json(200, {"changed": True, "sessions_revoked": False})   # 漏洞：不吊销其他会话
+        elif pr.path == "/auth/password/secure":
+            form = urllib.parse.parse_qs(self.body_str())
+            user, old, new = (form.get("user", [""])[0], form.get("old", [""])[0], form.get("new", [""])[0])
+            if USER_PASSWORDS.get(user) != old:
+                self.json(401, {"error": "wrong password"}); return
+            USER_PASSWORDS[user] = new
+            SESSION_VERSION[user] = SESSION_VERSION.get(user, 1) + 1   # 加固：改密后所有旧会话失效
+            self.json(200, {"changed": True, "sessions_revoked": True})
+        elif pr.path.startswith("/captcha/"):
+            form = urllib.parse.parse_qs(self.body_str())
+            cid, ans = form.get("captcha_id", [""])[0], form.get("answer", [""])[0]
+            if pr.path == "/captcha/verify":
+                # 漏洞：只比对答案，不绑定会话、用后不失效 → 同一验证码可无限重用
+                self.json(200, {"ok": CAPTCHAS.get(cid) == ans, "reusable": True})
+            elif pr.path == "/captcha/secure":
+                if cid in CAPTCHA_USED:
+                    self.json(400, {"ok": False, "error": "captcha already used"}); return
+                if CAPTCHAS.get(cid) != ans:
+                    self.json(400, {"ok": False, "error": "wrong captcha"}); return
+                CAPTCHA_USED.add(cid)   # 加固：一次性
+                self.json(200, {"ok": True})
+            elif pr.path == "/captcha/client-only":
+                # 漏洞：服务端完全不校验，直接放行（校验只在前端 JS 里做）
+                self.json(200, {"ok": True})
+            else:
+                self.json(404, {"error": "no such captcha endpoint"})
+        elif pr.path == "/reviews":
+            # 存储型 XSS 的写入点：评价内容不做任何过滤
+            form = urllib.parse.parse_qs(self.body_str())
+            REVIEWS.append({"author": form.get("author", ["guest"])[0], "text": form.get("text", [""])[0]})
+            self.json(200, {"stored": True, "total": len(REVIEWS)})
+        elif pr.path in ("/graphql", "/graphql/secure"):
+            # GraphQL 的 POST 形态：JSON body 带 query/variables
+            try:
+                obj = json.loads(self.body_str() or "{}")
+            except Exception:
+                self.json(400, {"error": "bad json"}); return
+            data, _ = self.graphql_exec(obj.get("query", ""), obj.get("variables") or {},
+                                        pr.path.endswith("/secure"))
+            self.json(200, data)
+        elif pr.path in ("/deserialize", "/deserialize/secure"):
+            # Python pickle 反序列化入口。漏洞版：真的反序列化并执行 gadget（只允许无害的 sleep/echo）；
+            # 加固版：拒绝一切非白名单格式（返回 400，不进入 pickle.loads）。
+            raw = self.body_str()
+            if pr.path.endswith("/secure"):
+                self.json(400, {"error": "unsupported payload format"})
+                return
+            try:
+                blob = base64.b64decode(raw, validate=True)
+            except Exception:
+                self.json(400, {"error": "bad base64"}); return
+            # 漏洞点：直接对用户数据调用 pickle.loads
+            try:
+                obj = pickle.loads(blob)
+                self.json(200, {"ok": True, "result": str(obj)[:100]})
+            except Exception as e:
+                self.json(200, {"ok": False, "error": str(e)[:120]})
+        elif pr.path.startswith("/api/login-limit"):
+            # 登录限流。漏洞版：无论失败多少次都不限速；加固版：按「账号 + 来源 IP」滑动窗口
+            form = urllib.parse.parse_qs(self.body_str())
+            user = form.get("user", [""])[0]
+            if pr.path.endswith("/secure"):
+                key = (user, self.client_address[0])
+                now = time.time()
+                with RATE_LOCK:
+                    hits = [t for t in RATE_LIMIT.get(key, []) if now - t < RATE_LIMIT_WINDOW]
+                    if len(hits) >= RATE_LIMIT_MAX:
+                        RATE_LIMIT[key] = hits
+                        self.json(429, {"error": "too many attempts", "retry_after": int(RATE_LIMIT_WINDOW - (now - hits[0]))})
+                        return
+                    hits.append(now)
+                    RATE_LIMIT[key] = hits
+            self.json(401, {"error": "bad credentials"})
         elif pr.path == "/redeem":
             form = urllib.parse.parse_qs(self.body_str())
             code = form.get("code", [""])[0]
@@ -388,6 +926,132 @@ class Handler(BaseHTTPRequestHandler):
             user, nick = form.get("user", [""])[0], form.get("nick", [""])[0]
             STORED_PROFILES[user] = nick   # 二阶注入的存储位（此处无过滤）
             self.json(200, {"stored": True, "user": user})
+        elif pr.path == "/api/profile":
+            # CSRF 漏洞版：Cookie 会话写端点，不要求 token、不校验 Origin、Cookie 无 SameSite
+            claims, err = check_jwt(self.cookie_token() or "")
+            if err or not claims:
+                self.json(401, {"error": "auth required"}); return
+            form = urllib.parse.parse_qs(self.body_str())
+            email = form.get("email", [""])[0]
+            EMAILS[claims["user"]] = email
+            # 响应里重新下发会话 Cookie，且不带 SameSite —— 探针据此判定跨站可达性
+            self.json_setcookie(200, {"updated": True, "user": claims["user"], "email": email},
+                                "token=" + issue_jwt(claims["user"]) + "; Path=/; HttpOnly")
+        elif pr.path == "/api/profile/secure":
+            # CSRF 加固版：必须带 X-CSRF-Token（与会话绑定）且 Origin 在白名单
+            claims, err = check_jwt(self.cookie_token() or "")
+            if err or not claims:
+                self.json(401, {"error": "auth required"}); return
+            origin = self.headers.get("Origin", "")
+            if origin and origin != "http://127.0.0.1:" + str(self.server.server_address[1]):
+                self.json(403, {"error": "origin not allowed"}); return
+            tok = self.headers.get("X-CSRF-Token", "")
+            if not tok or not hmac.compare_digest(tok, csrf_token_for(claims["user"])):
+                self.json(403, {"error": "csrf token missing or invalid"}); return
+            form = urllib.parse.parse_qs(self.body_str())
+            email = form.get("email", [""])[0]
+            EMAILS[claims["user"]] = email
+            self.json(200, {"updated": True, "user": claims["user"], "email": email})
+        elif pr.path in ("/shop/order", "/shop/order/secure"):
+            # 下单接口。漏洞版 /shop/order 信任客户端传来的 price / qty（隐藏字段、Copy as fetch 改包都打这里）；
+            # 加固版 /shop/order/secure 只认服务端价目表，qty <= 0 拒绝 → 探针必须判安全。
+            form = urllib.parse.parse_qs(self.body_str())
+            sku = form.get("sku", [""])[0]
+            qty_s = form.get("qty", ["1"])[0] or "1"
+            price = {"card-week": 10, "card-year": 500}.get(sku)
+            try:
+                qty = int(float(qty_s))
+            except ValueError:
+                self.json(400, {"error": "bad qty"}); return
+            if price is None:
+                self.json(400, {"error": "bad sku"}); return
+            vulnerable = pr.path == "/shop/order"
+            if vulnerable and "price" in form:
+                # 漏洞⓪：后端不重新核算价格，直接用前端传来的金额
+                try:
+                    price = float(form.get("price", [""])[0])
+                except ValueError:
+                    self.json(400, {"error": "bad price"}); return
+            if not vulnerable and qty < 1:
+                self.json(400, {"error": "bad qty"}); return   # 加固版：负数 / 0 数量拒绝（漏洞版放行）
+            with SHOP_LOCK:
+                SHOP_SEQ[0] += 1
+                oid = str(SHOP_SEQ[0])
+                card = next(iter(CARD_KEYS)) if CARD_KEYS else ""
+                amount = round(price * qty, 2)
+                SHOP_ORDERS[oid] = {"sku": sku, "qty": qty, "amount": amount,
+                                    "currency": "CNY", "status": "pending", "card_key": card}
+            self.json(200, {"order_id": oid, "amount": amount, "currency": "CNY", "status": "pending",
+                            "pay_url": "/gateway/pay?order_id=" + oid})
+        elif pr.path == "/shop/notify":
+            # 支付回调：漏洞③④⑤ —— 不验签、不核对金额/币种、已支付订单重复回调会再次发货
+            form = urllib.parse.parse_qs(self.body_str())
+            oid = form.get("order_id", [""])[0]
+            status = form.get("status", [""])[0]
+            amount = form.get("amount", [""])[0]
+            currency = form.get("currency", ["CNY"])[0]
+            sig = form.get("sign", [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            # 漏洞③：签名可选，缺失也放行（正确实现应强制校验）
+            if sig and sig != pay_sign(oid, amount, status):
+                self.json(400, {"error": "bad sign"}); return
+            # 漏洞④：不核对实付金额与币种
+            with SHOP_LOCK:
+                if status == "SUCCESS":
+                    # 漏洞⑤：无状态机与幂等，已 paid 的订单再次回调会再次「发货」
+                    o["status"] = "paid"
+                    o["shipped"] = o.get("shipped", 0) + 1
+            self.json(200, {"received": True, "order_id": oid, "shipped": o.get("shipped", 0)})
+        elif pr.path == "/shop/notify/secure":
+            # 支付回调加固版：强制验签 + 核对金额/币种/商户号 + 状态机幂等 → 探针必须判安全
+            form = urllib.parse.parse_qs(self.body_str())
+            oid = form.get("order_id", [""])[0]
+            status = form.get("status", [""])[0]
+            amount = form.get("amount", [""])[0]
+            currency = form.get("currency", [""])[0]
+            merchant = form.get("merchant", [""])[0]
+            sig = form.get("sign", [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            if not sig or not hmac.compare_digest(sig, pay_sign(oid, amount, status)):
+                self.json(400, {"error": "bad sign"}); return
+            if merchant != "range-merchant":
+                self.json(400, {"error": "merchant mismatch"}); return
+            try:
+                if int(float(amount)) != o["amount"] or currency != o["currency"]:
+                    self.json(400, {"error": "amount or currency mismatch"}); return
+            except ValueError:
+                self.json(400, {"error": "bad amount"}); return
+            with SHOP_LOCK:
+                if o["status"] != "pending":   # 状态机 + 幂等：非待支付态直接忽略
+                    self.json(200, {"received": True, "ignored": True, "status": o["status"]}); return
+                if status == "SUCCESS":
+                    o["status"] = "paid"
+                    o["shipped"] = 1
+            self.json(200, {"received": True, "order_id": oid, "shipped": o.get("shipped", 0)})
+        elif pr.path == "/shop/pay":
+            # 模拟支付平台：用户真实付款后由平台发起回调
+            # 仅用于让探针拿到一个「合法已支付」订单做基线；金额不可指定（防 0.01 替换的对照）
+            form = urllib.parse.parse_qs(self.body_str())
+            oid = form.get("order_id", [""])[0]
+            o = SHOP_ORDERS.get(oid)
+            if not o:
+                self.json(404, {"error": "no such order"}); return
+            sig = pay_sign(oid, str(o["amount"]), "SUCCESS")
+            body = urllib.parse.urlencode({"order_id": oid, "status": "SUCCESS", "amount": str(o["amount"]),
+                                           "currency": o["currency"], "merchant": "range-merchant",
+                                           "sign": sig}).encode()
+            req = urllib.request.Request("http://127.0.0.1:%d/shop/notify/secure" % self.server.server_address[1],
+                                         data=body)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+            except Exception:
+                pass
+            self.json(200, {"paid": True, "order_id": oid})
         else:
             self.reply(404, "nope", "text/plain")
 
@@ -399,6 +1063,16 @@ def main():
     args = ap.parse_args()
     UPDIR = args.updir
     os.makedirs(UPDIR, exist_ok=True)
+    # 路径穿越靶场的目录：根目录内放正常文件，根目录之外的同级目录放「诱饵」配置文件。
+    # 全部位于系统临时目录下，由本进程独占，退出时清理。
+    shutil.rmtree(FILES_ROOT, ignore_errors=True)
+    shutil.rmtree(FILES_BAIT_DIR, ignore_errors=True)
+    os.makedirs(os.path.join(FILES_ROOT, "docs"))
+    os.makedirs(FILES_BAIT_DIR)
+    with open(os.path.join(FILES_ROOT, "docs", "readme.txt"), "w", encoding="utf-8") as f:
+        f.write("public readme\n")
+    with open(os.path.join(FILES_ROOT, "..", os.path.basename(FILES_BAIT_DIR), "db-config.ini"), "w", encoding="utf-8") as f:
+        f.write("[db]\nhost=127.0.0.1\nuser=shop_ro\npassword=RANGE-DB-PASSWORD-SECRET\n")
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print("range on http://127.0.0.1:" + str(args.port), "updir:", UPDIR)
     srv.serve_forever()

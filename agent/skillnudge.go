@@ -16,20 +16,28 @@ var skillSignalRules = []struct {
 	skill string
 	words []string
 }{
-	{"deserialization-exploit", []string{"反序列化", "rememberme", "viewstate", "pickle", "unserialize", "ysoserial"}},
+	{"deserialization-exploit", []string{"反序列化", "rememberme", "viewstate", "pickle", "unserialize", "ysoserial", "gadget", "urldns", "url dns", "aced0005", "gASV", "phar"}},
+	// 路径穿越的信号词比「附件 / 文件」更具体，必须排在 file-upload-exploit 之前：
+	// 「下载附件接口能否用 ../ 读到目录外文件」说的是读取而非上传。
+	{"injection-exploit", []string{"路径穿越", "目录穿越", "lfi", "../", "..\\", "读到目录外", "文件读取", "文件下载接口"}},
 	{"race-condition", []string{"竞态", "并发", "toctou", "超卖", "重复领取"}},
-	{"cache-poisoning", []string{"缓存", "投毒", "cdn"}},
-	{"graphql-exploit", []string{"graphql", "内省", "introspection"}},
+	// 组件的具体产品名比「未授权」这类通用鉴权词更具体，必须排在 authz-bypass 之前：
+	// 「actuator/env 未授权能否读到数据库密码」是组件管理端问题，不是通用越权。
+	{"component-exploit", []string{"actuator", "nacos", "shiro", "log4j", "druid", "heapdump", "env 泄露", "kong", "apisix", "weblogic", "websphere"}},
+	{"cache-poisoning", []string{"缓存", "投毒", "cdn", "非键输入", "unkeyed", "缓存键", "缓存命中"}},
+	{"graphql-exploit", []string{"graphql", "内省", "introspection", "别名批量", "字段建议", "did you mean", "graphiql", "schema 泄露"}},
 	{"file-upload-exploit", []string{"上传", "multipart", "附件", "头像", "文件解析"}},
 	{"ssrf-exploit", []string{"ssrf", "内网", "元数据", "回连", "169.254"}},
 	{"cloud-cred-abuse", []string{"云凭据", "临时凭据", "accesskey", "access_key", "get-caller-identity", "sts", "云账号"}},
 	{"container-exploit", []string{"docker", "k8s", "kubernetes", "etcd", "kubelet", "容器", "编排", "pod", "serviceaccount", "6443", "2375", "2379", "10250"}},
-	{"xss-exploit", []string{"xss", "反射型", "存储型", "富文本"}},
-	{"authz-bypass", []string{"越权", "idor", "未授权", "jwt", "会话", "权限绕过", "水平", "垂直"}},
+	{"xss-exploit", []string{"xss", "反射型", "存储型", "dom 型", "dom型", "dom xss", "innerhtml", "location.hash", "富文本"}},
+	{"authz-bypass", []string{"越权", "idor", "未授权", "jwt", "会话", "权限绕过", "水平", "垂直", "登出", "改密", "旧 token", "旧token", "管理接口"}},
 	{"injection-exploit", []string{"注入", "sql", "ssti", "模板注入", "表达式注入"}},
-	{"component-exploit", []string{"组件", "中间件", "n-day", "cve", "actuator", "nacos", "shiro", "log4j", "指纹", "版本", "kong", "apisix"}},
-	{"logic-abuse", []string{"逻辑", "兑换", "订单", "支付", "审批", "状态机", "优惠券"}},
-	{"misconfig-exploit", []string{"重定向", "cors", "接管", "安全头", "目录列表"}},
+	{"component-exploit", []string{"组件", "中间件", "n-day", "cve", "指纹", "版本", "管理端"}},
+	{"logic-abuse", []string{"逻辑", "兑换", "订单", "支付", "审批", "状态机", "优惠券", "回调", "发货", "卡密", "notify", "webhook", "改价", "隐藏字段", "金额篡改", "负数", "步骤跳过", "成功页"}},
+	{"csrf-exploit", []string{"csrf", "跨站请求伪造", "samesite", "借刀杀人"}},
+	{"brute-force", []string{"爆破", "弱口令", "字典", "撞库", "凭据填充", "credential stuffing", "验证码", "captcha", "限流", "限速", "rate limit", "账号枚举", "用户枚举", "登录失败次数"}},
+	{"misconfig-exploit", []string{"重定向", "cors", "接管", "安全头", "目录列表", "信息泄露", "报错", "堆栈", "备份文件", "password_hash", "点击劫持", "clickjacking", "x-frame-options", "frame-ancestors", "iframe 嵌入"}},
 	{"request-smuggling", []string{"走私", "cl.te", "te.cl", "desync", "content-length"}},
 	{"oauth-flow-abuse", []string{"oauth", "oidc", "redirect_uri", "授权码", "第三方登录"}},
 	{"prototype-pollution", []string{"原型污染", "__proto__", "constructor", "深合并"}},
@@ -38,7 +46,6 @@ var skillSignalRules = []struct {
 	{"cache-deception", []string{"缓存欺骗", ".js 后缀", "后缀欺骗"}},
 	{"websocket-abuse", []string{"websocket", "ws://", "wss://", "cswsh", "实时"}},
 	{"chain-attack", []string{"利用链", "串联", "组合利用"}},
-	{"brute-force", []string{"爆破", "弱口令", "字典"}},
 	{"api-recon", []string{"接口", "端点", "参数", "路由", "api"}},
 }
 
