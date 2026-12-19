@@ -32,7 +32,7 @@ var skillSignalRules = []struct {
 	{"container-exploit", []string{"docker", "k8s", "kubernetes", "etcd", "kubelet", "容器", "编排", "pod", "serviceaccount", "6443", "2375", "2379", "10250"}},
 	{"xss-exploit", []string{"xss", "反射型", "存储型", "dom 型", "dom型", "dom xss", "innerhtml", "location.hash", "富文本"}},
 	{"authz-bypass", []string{"越权", "idor", "未授权", "jwt", "会话", "权限绕过", "水平", "垂直", "登出", "改密", "旧 token", "旧token", "管理接口"}},
-	{"injection-exploit", []string{"注入", "sql", "ssti", "模板注入", "表达式注入"}},
+	{"injection-exploit", []string{"注入", "sql", "ssti", "模板注入", "表达式注入", "xxe", "外部实体", "xml实体", "xml 实体", "dtd", "crlf", "响应拆分", "响应头注入", "头注入", "csv注入", "csv 注入", "公式注入", "csv injection", "formula injection", "导出注入", "盲注", "逐位读", "布尔盲注", "union select", "堆叠注入", "order by 注入", "排序注入", "时间差注入", "时间盲注", "waf 绕过", "黑名单绕过", "双写绕过", "json 注入", "json注入"}},
 	{"component-exploit", []string{"组件", "中间件", "n-day", "cve", "指纹", "版本", "管理端"}},
 	{"logic-abuse", []string{"逻辑", "兑换", "订单", "支付", "审批", "状态机", "优惠券", "回调", "发货", "卡密", "notify", "webhook", "改价", "隐藏字段", "金额篡改", "负数", "步骤跳过", "成功页"}},
 	{"csrf-exploit", []string{"csrf", "跨站请求伪造", "samesite", "借刀杀人"}},

@@ -45,7 +45,9 @@ description: 渗透测试攻击总纲与技能路由。侦察（api-recon 等）
 | 攻击面 | 信号（在资产/流量里找什么） | 承接技能 |
 |---|---|---|
 | **注入类** | 参数值回显进 SQL 错误、查询结果排序/过滤位；模板渲染痕迹（{{7*7}}）；命令执行回显或时间差 | injection-exploit |
+| **注入深度** | 判别阳性后需证明读取深度：无报错回显（统一错误页/异步接口）、排序位 sort 参数、JSON body 里的值、带关键字黑名单的过滤 | injection-exploit（深度专项：盲注逐位 / UNION / 堆叠 / ORDER BY 翻转 / 时间差 / WAF 绕过 / JSON 内嵌） |
 | **路径穿越** | 带 file/path/name/doc/filename 参数且返回文件内容的接口：下载附件、预览原图、导出对账单、读取配置 | injection-exploit（路径穿越专项） |
+| **XXE / 头注入 / CSV 注入** | 接收 XML 的导入/解析接口（DTD 外部实体）；重定向 next / Location / Set-Cookie 类参数（%0d%0a 拆响应头）；后台把用户提交内容导出成 CSV（= + - @ 开头单元格） | injection-exploit（XXE / CRLF / CSV 专项） |
 | **认证/授权** | 带 id/uid/orderId/userId 的已认证端点；多角色/多租户；JWT/自签 session；管理端点在前端路由泄露；登录/登出/改密接口 | authz-bypass |
 | **文件上传** | upload/import/attach/avatar 端点、multipart 请求、文件类型提示 | file-upload-exploit |
 | **SSRF** | url/fetch/proxy/imageUrl/webhook/callback 类参数、HTML 转 PDF、导入远程文件 | ssrf-exploit |

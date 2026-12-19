@@ -23,5 +23,5 @@ jobs:
       - name: Compile-check all attack scripts
         run: |
           find skills tools/selftest -name '*.py' -print0 | xargs -0 python -m py_compile
-      - name: Skill lint + selftest harness (38 checks)
+      - name: Skill lint + selftest harness (47 checks)
         run: python tools/selftest/harness.py

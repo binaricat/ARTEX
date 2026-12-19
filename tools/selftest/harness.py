@@ -7,9 +7,11 @@ ARTEX 攻击技能族自证靶场回归：起 range + callback server，用技�
 覆盖：技能 lint、SQLi 探测、IDOR 双账号、竞态 last-byte、上传矩阵解析、目录爆破、
 SSRF 回连、payload 生成器、靶场语义自检（命令注入/SSTI/JWT alg:none）、CSRF、支付链、
 会话生命周期、验证码、敏感信息泄露与 CORS、垂直越权、存储型 XSS、路径穿越、登录限流、
-DOM 型 XSS（静态判定）、点击劫持、GraphQL、pickle 反序列化可达、缓存投毒、组件管理端未授权。
+DOM 型 XSS（静态判定）、点击劫持、GraphQL、pickle 反序列化可达、缓存投毒、组件管理端未授权、
+XXE 外部实体、CRLF 响应头注入、CSV 公式注入，以及注入深度（盲注逐位读、ORDER BY 注入、
+时间差注入、WAF 黑名单绕过、JSON 内嵌注入）。
 """
-import base64, hashlib, json, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request
+import base64, hashlib, json, os, re, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -519,6 +521,162 @@ def test_component():
            rc == 0 and len(vuln) == 2 and hits == 4 and not leaked,
            "hits=%d vulnerable=%s leaked_secret=%s" % (hits, ",".join(vuln), leaked))
 
+# ---------- 35. XXE ----------
+def test_xxe(rng_pid):
+    bait = os.path.join(tempfile.gettempdir(), "range-secret-%d" % rng_pid, "db-config.ini")
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "xxe_probe.py"),
+                         ["-u", BASE, "--bait", bait, "--marker", "RANGE-DB", "--out", "out-xxe"])
+    rep = {}
+    try: rep = json.load(open("out-xxe/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 1 条漏洞段（外部实体展开）+ 3 条基线（普通 XML 可达 / 加固拒绝 DTD / 加固合法规）
+    record("xxe_probe(外部实体读到诱饵文件 + 加固基线)", rc == 0 and len(vuln) == 1 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 36. CRLF header injection ----------
+def test_crlf():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "crlf_probe.py"),
+                         ["-u", BASE, "--out", "out-crlf"])
+    rep = {}
+    try: rep = json.load(open("out-crlf/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 1 条漏洞段（注入头）+ 3 条基线（正常跳转 / 加固拒绝 / 加固仍可跳转）
+    record("crlf_probe(%0d%0a 响应头注入 + 加固拒绝基线)", rc == 0 and len(vuln) == 1 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 37. CSV formula injection ----------
+def test_csv_injection():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "csv_probe.py"),
+                         ["-u", BASE, "--out", "out-csv"])
+    rep = {}
+    try: rep = json.load(open("out-csv/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 1 条漏洞段（公式单元格原样）+ 3 条基线（可写入导出 / 加固前缀单引号 / 普通文本不受影响）
+    record("csv_probe(公式单元格原样导出 + 加固前缀基线)", rc == 0 and len(vuln) == 1 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 38. blind SQLi depth (boolean / no-error / bit-by-bit / UNION / stacked) ----------
+def test_blind_sqli():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "blind_sqli_probe.py"),
+                         ["-u", BASE + "/api/products", "--param", "q", "--max-bits", "24",
+                          "--rate", "30", "--out", "out-blind"])
+    rep = {}
+    try: rep = json.load(open("out-blind/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    incomplete = rep.get("blind_incomplete", False)
+    # 4 条漏洞段（布尔 / 逐位 / UNION / 堆叠）+ 3 条基线（可达 / 报错关闭仍可判 / 加固无差异）
+    record("blind_sqli_probe(布尔/逐位/UNION/堆叠 + 加固基线)",
+           rc == 0 and len(vuln) == 4 and hits == 7 and not incomplete,
+           "hits=%d vulnerable=%s incomplete=%s" % (hits, ",".join(vuln), incomplete))
+
+def test_blind_sqli_blocked():
+    """反向对照：请求被限流时，探针必须报告「不完整」而不是读出半截结果。
+    起一个前 N 次转发到靶场、之后返回 429 的代理，让限流发生在逐位读取中途。"""
+    import threading, urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    state = {"n": 0}
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            state["n"] += 1
+            if state["n"] > 16:
+                b, code = b'{"error":"too many requests"}', 429
+            else:
+                try:
+                    with urllib.request.urlopen(BASE + self.path, timeout=15) as r:
+                        b, code = r.read(), r.status
+                except urllib.error.HTTPError as e:
+                    b, code = e.read(), e.code
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "blind_sqli_probe.py"),
+                             ["-u", "http://127.0.0.1:%d/api/products" % port, "--param", "q",
+                              "--max-bits", "40", "--rate", "50", "--out", "out-blind-blocked"])
+        rep = {}
+        try: rep = json.load(open("out-blind-blocked/report.json", encoding="utf-8"))
+        except Exception: pass
+        incomplete = rep.get("blind_incomplete", False)
+        reason = rep.get("blocked_reason", "")
+        # 必须判为不完整、给出原因，且 B4 不计入漏洞段
+        b4_in_vuln = "B4" in rep.get("vulnerable_checks", [])
+        record("blind_sqli_probe(限流时报告不完整而非半截结果)",
+               rc != 0 and incomplete and bool(reason) and not b4_in_vuln,
+               "incomplete=%s reason=%s b4_counted=%s" % (incomplete, reason, b4_in_vuln))
+    finally:
+        srv.shutdown()
+
+# ---------- 39. ORDER BY injection ----------
+def test_orderby_sqli():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "orderby_sqli_probe.py"),
+                         ["-u", BASE + "/api/orders", "--param", "sort", "--max-bits", "12",
+                          "--rate", "30", "--out", "out-orderby"])
+    rep = {}
+    try: rep = json.load(open("out-orderby/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 2 条漏洞段（顺序翻转 / 逐位读）+ 2 条基线（顺序可观察 / 白名单拒绝）
+    record("orderby_sqli_probe(排序位顺序翻转 + 逐位读 + 白名单基线)", rc == 0 and len(vuln) == 2 and hits == 4,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 40. timing-based injection ----------
+def test_timing_sqli():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "timing_sqli_probe.py"),
+                         ["-u", BASE + "/api/lookup", "--param", "ip", "--out", "out-timing"])
+    rep = {}
+    try: rep = json.load(open("out-timing/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 3 条漏洞段（延迟 / 可重复 / 延迟可控）+ 2 条基线（本底 / 加固无延迟）
+    record("timing_sqli_probe(重查询延迟可重复可控 + 加固基线)", rc == 0 and len(vuln) == 3 and hits == 5,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 41. WAF keyword-blacklist bypass ----------
+def test_waf_bypass():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "waf_bypass_probe.py"),
+                         ["-u", BASE + "/api/filter", "--param", "tag", "--out", "out-waf"])
+    rep = {}
+    try: rep = json.load(open("out-waf/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 1 条漏洞段（双写绕过）+ 4 条（可达 / 直接被拦 / 大小写不绕过 / 加固参数化）
+    record("waf_bypass_probe(双写绕过黑名单 + 参数化基线)", rc == 0 and len(vuln) == 1 and hits == 5,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
+# ---------- 42. JSON-embedded injection ----------
+def test_json_sqli():
+    rc, out = run_script(os.path.join(SKILLS, "injection-exploit", "scripts", "json_sqli_probe.py"),
+                         ["-u", BASE + "/api/coupon", "--field", "code", "--out", "out-json"])
+    rep = {}
+    try: rep = json.load(open("out-json/report.json", encoding="utf-8"))
+    except Exception: pass
+    hits = rep.get("hits", 0)
+    vuln = rep.get("vulnerable_checks", [])
+    # 3 条漏洞段（引号闭合 / 布尔 / UNION）+ 3 条（可达 / 类型校验 / 加固无差异）
+    record("json_sqli_probe(JSON 两层解析注入 + 类型校验与加固基线)", rc == 0 and len(vuln) == 3 and hits == 6,
+           "hits=%d vulnerable=%s" % (hits, ",".join(vuln)))
+
 def main():
     os.chdir(HERE)
     print("== ARTEX 攻击技能族自证靶场 ==")
@@ -575,6 +733,15 @@ def main():
         test_deser()
         test_cache_poison()
         test_component()
+        test_xxe(rng.pid)
+        test_crlf()
+        test_csv_injection()
+        test_blind_sqli()
+        test_blind_sqli_blocked()
+        test_orderby_sqli()
+        test_timing_sqli()
+        test_waf_bypass()
+        test_json_sqli()
     finally:
         rng.terminate(); cb.terminate(); smg.terminate(); wsr.terminate()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
