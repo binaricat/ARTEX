@@ -65,3 +65,31 @@ func TestZeroPolicyKeepsDefaults(t *testing.T) {
 		t.Fatalf("cooldown=%v, want the first ladder rung (~1min)", d)
 	}
 }
+
+// 冷却窗口内再次失败要把窗口顺延：首档冷却(1min)比一次调用的重试预算(6x15s)还短，
+// 不顺延的话窗口会在调用还没结束时就到期，下一次调用又会选中这个刚失败的后端。
+func TestTripReArmsWindowWhileOpen(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	reg.SetPolicy(2, 0) // 连续 2 次瞬时失败即熔断，冷却走默认阶梯(首档 1 分钟)
+	if reg.Trip(7, "boom", false) {
+		t.Fatal("first failure must not trip at threshold 2")
+	}
+	if !reg.Trip(7, "boom", false) {
+		t.Fatal("second consecutive failure should trip")
+	}
+	first := reg.Get(7).OpenUntil
+	time.Sleep(5 * time.Millisecond)
+	if reg.Trip(7, "boom again", false) {
+		t.Fatal("a failure inside the window must not count a new trip")
+	}
+	st := reg.Get(7)
+	if !st.OpenUntil.After(first) {
+		t.Fatalf("window must be re-armed from the latest failure: first=%v now=%v", first, st.OpenUntil)
+	}
+	if st.Trips != 1 {
+		t.Fatalf("re-arm must not increment trips, got %d", st.Trips)
+	}
+	if !st.Open() {
+		t.Fatal("breaker must still be open")
+	}
+}

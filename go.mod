@@ -2,6 +2,11 @@ module github.com/Autumn-27/artex
 
 go 1.26.3
 
+// norma (LLM 适配层) 已内联到 third_party/norma：上游 github.com/Autumn-27/norma
+// 已下架，且本地对 openai-responses 流解析做了必要修复（网关不发 delta 事件时
+// 还原工具参数、检测被截断的参数），详见 third_party/norma/llm/openai_responses.go。
+replace github.com/Autumn-27/norma => ./third_party/norma
+
 require (
 	github.com/Autumn-27/norma v0.4.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
@@ -13,6 +18,7 @@ require (
 	github.com/projectdiscovery/dnsx v1.2.3
 	golang.org/x/crypto v0.55.0
 	golang.org/x/net v0.58.0
+	golang.org/x/sys v0.47.0
 	golang.org/x/text v0.41.0
 	modernc.org/sqlite v1.52.0
 )
@@ -53,7 +59,6 @@ require (
 	golang.org/x/exp v0.0.0-20250106191152-7588d65b2ba8 // indirect
 	golang.org/x/mod v0.40.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/tools v0.49.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.72.3 // indirect

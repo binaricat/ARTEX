@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -163,6 +164,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement:   wrapupSettlement("mainagent", nil),
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    m.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
+		// 悬空承诺续跑:模型宣布了操作却没发工具调用就 end_turn 时注入续跑指令,
+		// 避免主会话只回一句「稍等」就断(见 agent/nudge.go)。
+		Hooks: NewRepetitionBreakerHooks(NewDanglingNudgeHooks(nil, "mainagent task "+strconv.FormatInt(taskID, 10)), "mainagent task "+strconv.FormatInt(taskID, 10)),
 	}
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx

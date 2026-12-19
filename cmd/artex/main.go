@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -94,6 +95,22 @@ func run() int {
 	defer stop()
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
+
+	// 单实例互斥：必须在打开 store / 构造 server 之前——第二个实例若走到
+	// server.New()，就会先执行 ResetRunningIntents() 把正在运行的实例手里的
+	// running 意图重置为 open，然后才在 bind 端口时发现被占用而退出（2026-10-31
+	// 双实例事故的根因，见 cmd/artex/instlock.go 注释）。取不到锁就直接干净退出，
+	// 让 start.bat 的守护循环停止重试，而不是 60s 一次地空转破坏状态。
+	releaseLock, lockErr := acquireInstanceLock(*dataDir)
+	switch {
+	case errors.Is(lockErr, errInstanceLocked):
+		log.Printf("[boot] 另一个 artex 实例已占用数据目录 %s，本进程退出（不触碰其意图状态）", *dataDir)
+		return 0 // 退出码 0 = 干净退出，start.bat 不再重启
+	case lockErr != nil:
+		log.Printf("[boot] 单实例锁不可用(%v)，继续启动", lockErr)
+	default:
+		defer releaseLock()
+	}
 
 	mgr, err := server.NewManager(*dataDir, *proxy)
 	if err != nil {

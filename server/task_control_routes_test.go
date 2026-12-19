@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +15,8 @@ func TestWorkerControlRoutes(t *testing.T) {
 	defer m.Close()
 
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s, stop := newTestServer(t, m, td, td, td)
+	defer stop()
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {

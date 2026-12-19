@@ -106,6 +106,10 @@ type ToolSet struct {
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
 	notify func()
+	// scopeChanged, if set, is invoked after add_task_scope widened the task's
+	// authorization scope (授权门缓存失效入口, server 侧接 Invalidate+Refresh)。
+	// nil = no propagation (tests, non-engine constructions).
+	scopeChanged func()
 	// notifyFinding, if set, wakes the task's planner when this run reports a finding,
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
@@ -241,6 +245,11 @@ func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() 
 
 // SetEnrich wires the async enrichment engine (DNS/HTTP auto-completion).
 func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
+
+// SetScopeChange registers the authorization-gate invalidation hook: fired
+// right after add_task_scope widened the task's scope so enforcement caches
+// refresh immediately instead of waiting out their TTL.
+func (t *ToolSet) SetScopeChange(fn func()) { t.scopeChanged = fn }
 
 // SetOwnerNode sets the exploration node that writes anchor to (worker: its
 // intent node; planner/main: the begin root). Assets created/referenced while
@@ -1282,11 +1291,23 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
+				msg := fmt.Sprintf("intent created: %d", ids[0])
+				// 未点名技能时回候选（点名率是技能采用率的瓶颈，见 skillnudge.go）。
+				if hint := skillNamingHint([]string{items[0].Summary}); hint != "" {
+					msg += "\n" + hint
+				}
+				return actool.Text(msg), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			summaries := make([]string, len(items))
+			for i, it := range items {
+				summaries[i] = it.Summary
+			}
+			if hint := skillNamingHint(summaries); hint != "" {
+				out["skill_hint"] = hint
 			}
 			return jsonResult(out)
 		})
@@ -1366,7 +1387,9 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
-		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
+		"repro_steps": str("可选：复现步骤（编号列表文本，含关键请求/参数）——没有它报告不可复现"),
+		"fix_hint":    str("可选：修复建议（一句话到一段：该改哪类校验/配置/默认值）"),
+		"intent_id":   idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
@@ -1374,6 +1397,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			ReproSteps, FixHint                          string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
@@ -1384,6 +1408,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
+		}
+		// 软去重：同探索里已有同 vulnclass+name 的确认漏洞时【照常落库】（一次调用 = 一条
+		// 发现是既有契约，两条既有测试钉着它；拒绝上报还会让模型漏报真漏洞），但在返回里
+		// 带上 duplicate_of 与提示：报告侧可据此归并，模型据此改用既有的那条补证据。
+		// 必须传探索 id（t.ts.ID()），不是 t.taskID —— 见 FindDuplicateFinding 的注释。
+		dupOf, dupSeen := "", false
+		if dup, dupID, derr := t.ts.FindDuplicateFinding(t.ts.ID(), a.VulnClass, a.Name); derr == nil && dup {
+			dupSeen, dupOf = true, dupID
 		}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
 		// stripTrafficParameters already removes them from the advertised schema, but
@@ -1400,7 +1432,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		// 复现步骤/修复建议作为结构化块并入 evidence（报告页与遥测都能看到，且不改 schema）。
+		evidence := a.Evidence
+		if s := strings.TrimSpace(a.ReproSteps); s != "" {
+			evidence += "\n\n## 复现步骤\n" + s
+		}
+		if s := strings.TrimSpace(a.FixHint); s != "" {
+			evidence += "\n\n## 修复建议\n" + s
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1431,7 +1471,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			DuplicateOf    string `json:"duplicate_of,omitempty"`
+			DuplicateNote  string `json:"duplicate_note,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", DuplicateOf: dupOf}
+		if dupSeen {
+			result.DuplicateNote = "本任务里已有同 vulnclass+name 的确认漏洞（duplicate_of 指向它）。这条也已保存，但通常你要做的是：补充证据到既有那条（follow-up/traffic 绑定）而不是新开一条；若确属另一个实例，请让 name 可区分（加路径/参数限定）。"
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"

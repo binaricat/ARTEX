@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,6 +26,71 @@ import (
 func isFKViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+// isLLMUnavailable reports whether err means "no LLM could serve this call right
+// now" — the whole chain exhausted (all cooling/failing) or the upstream stalled
+// until the watchdog gave up. Those two deserve a user-visible notice; ordinary
+// per-call 4xx/parse errors do not.
+func isLLMUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, llmpool.ErrExhausted) || errors.Is(err, llm.ErrStreamStalled) {
+		return true
+	}
+	// 链塌到 <2 个成员时池子不启用，失败是裸 provider 错误（连接被拒/DNS/超时/鉴权/额度），
+	// 那些同样意味着「现在没有可用的 LLM」，也该提示用户。
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, m := range []string{"connection refused", "no such host", "i/o timeout", "connectex", "connection reset", "status 401", "status 402", "status 403", "context deadline exceeded"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteLLMUnavailableReason is the model_error variant: a worker's turn can end with
+// reason=model_error while err is nil, so the reason string is the signal. Emits the
+// same throttled notice.
+func (e *Engine) noteLLMUnavailableReason(t *Task, reason string) {
+	if t == nil || reason != string(harness.ReasonModelError) {
+		return
+	}
+	now := time.Now()
+	if v, ok := e.llmNote.Load(t.ID); ok {
+		if last, _ := v.(int64); last > 0 && now.Sub(time.Unix(last, 0)) < 5*time.Minute {
+			return
+		}
+	}
+	e.llmNote.Store(t.ID, now.Unix())
+	log.Printf("[llm] task %s: 模型调用失败(model_error) — 已提示用户检查 LLM 配置", t.ID)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "⚠ 模型调用失败：LLM 全部不可用或全部超时（可能已熔断）。任务会自动重试。请到 系统 → LLM 配置 检查网络与各配置的熔断状态"})
+}
+
+// noteLLMUnavailable emits a throttled, user-visible activity when a task's LLM is
+// fully unavailable, so the operator learns why a task stopped making progress
+// instead of staring at a silent stall. Throttled per task (5 min): the planner's
+// 15s retry ladder would otherwise flood the transcript.
+func (e *Engine) noteLLMUnavailable(t *Task, err error) {
+	if t == nil || !isLLMUnavailable(err) {
+		return
+	}
+	now := time.Now()
+	if v, ok := e.llmNote.Load(t.ID); ok {
+		if last, _ := v.(int64); last > 0 && now.Sub(time.Unix(last, 0)) < 5*time.Minute {
+			return
+		}
+	}
+	e.llmNote.Store(t.ID, now.Unix())
+	log.Printf("[llm] task %s: LLM 全部不可用(%v) — 已提示用户", t.ID, err)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "⚠ LLM 全部不可用（全部超时或熔断）：任务会自动重试。请到 系统 → LLM 配置 检查网络与各配置的熔断状态"})
 }
 
 // dropReason classifies why an activity write was dropped, so the log can be
@@ -102,6 +169,7 @@ type Engine struct {
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
+	llmNote  sync.Map // taskID -> int64 unix, last time we told the user "all LLMs are unavailable" (throttle)
 
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
@@ -135,6 +203,7 @@ type Engine struct {
 	steerBox map[int64][]string
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	planFail     sync.Map // taskID -> *int32, 连续失败的规划轮数(驱动失败重试退避)
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -288,6 +357,48 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
+}
+
+// Shutdown cancels every task's long-lived runtime context and waits for all of
+// their goroutines (planner, workers, deadline coordinator) to return.
+//
+// This is the process-wide counterpart of StopTask: StopTask tears down exactly
+// one task because the user deleted it, while Shutdown tears down everything
+// because the server itself is going away. Without it, cancelling the parent
+// context is not enough on its own — nothing waits for the goroutines to
+// actually unwind, so a caller that closes the database next still races
+// in-flight planner/worker writes (observed as "sql: database is closed"
+// retries after Close, and as t.TempDir cleanup failing with "directory not
+// empty" in tests).
+func (e *Engine) Shutdown(ctx context.Context) {
+	e.runtimeMu.Lock()
+	runtimes := make([]*taskRuntime, 0, len(e.runtimes))
+	for _, rt := range e.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	e.runtimeMu.Unlock()
+
+	for _, rt := range runtimes {
+		rt.cancel()
+	}
+	// Wait for every runtime, but never longer than the caller allows: a stuck
+	// LLM call must not turn shutdown into a hang.
+	done := make(chan struct{})
+	go func() {
+		for _, rt := range runtimes {
+			rt.wg.Wait()
+		}
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Printf("[engine] shutdown timed out with %d task runtime(s) still draining", len(runtimes))
+	}
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight
@@ -607,7 +718,7 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	}
 	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
 	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || (!isThinkingOnlyTurn(messages) && !agent.IsDanglingCommitmentTurn(messages)) {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -797,6 +908,51 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+// plannerRetryBase 是一轮规划失败后的重试退避基数：15s 起步、每次失败线性增长，
+// 上限为任务自身的 planner 心跳间隔（因此不会比「等心跳」更慢）。
+const plannerRetryBase = 15 * time.Second
+
+// plannerRetryBackoff 返回第 fails 次连续失败后的重试延迟。
+func plannerRetryBackoff(fails int, ceiling time.Duration) time.Duration {
+	if fails < 1 {
+		fails = 1
+	}
+	d := time.Duration(fails) * plannerRetryBase
+	if ceiling > 0 && d > ceiling {
+		return ceiling
+	}
+	return d
+}
+
+// bumpPlannerFailure counts one failed planning round for the task.
+func (e *Engine) bumpPlannerFailure(taskID string) int {
+	v, _ := e.planFail.LoadOrStore(taskID, new(int32))
+	return int(atomic.AddInt32(v.(*int32), 1))
+}
+
+// clearPlannerFailure resets the streak after a round that did not fail.
+func (e *Engine) clearPlannerFailure(taskID string) {
+	e.planFail.Delete(taskID)
+}
+
+// schedulePlannerRetry re-arms exactly one planning round after the failure
+// backoff. It is a nudge, not a loop: the round it wakes either succeeds (streak
+// cleared) or fails again and schedules the next, longer one.
+func (e *Engine) schedulePlannerRetry(ctx context.Context, t *Task, ceiling time.Duration) {
+	fails := e.bumpPlannerFailure(t.ID)
+	delay := plannerRetryBackoff(fails, ceiling)
+	log.Printf("[planner] task %s 将在 %v 后重试规划(连续失败 %d 次)", t.ID, delay, fails)
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			t.Notify()
+		}
+	}()
+}
+
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
 	// 心跳定时器在 loop 入口臂 = 从任务 start 计时:即使是跳过首轮 planner 的 seed 任务
@@ -882,7 +1038,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			e.noteLLMUnavailable(t, err)
+			// 失败的一轮必须自己安排重试。循环其余部分只等「边沿触发」和心跳，而前沿为空
+			// 时不会产生任何边沿（没有 worker 收工、没有新发现），任务就会一直静置到下一次
+			// 心跳——2026-11-01 实测 planner 报错后 2.5 分钟零进展（open/running 意图都是 0），
+			// 网关抖动频繁时每个失败轮都要赔上一整个心跳周期。退避上限取心跳间隔，所以不会
+			// 比现状更慢；成功一轮后计数清零。
+			e.schedulePlannerRetry(ctx, t, interval)
 		case met:
+			e.clearPlannerFailure(t.ID)
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
@@ -893,6 +1057,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 归为 stopped(而非 blocked)。
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
+			e.clearPlannerFailure(t.ID)
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
 		e.touch(t.ID)
@@ -988,6 +1153,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+		} else {
+			// 回退成功原本是静默的——task 9 出现同意图被多 slot 反复领取/终态落库竞态，
+			// 需要这条日志定位是哪类取消(暂停/删除/截止)在驱动 running→open 循环。
+			log.Printf("[worker %s] task %s 意图 #%d 开局执行上下文不可用(暂停/删除/取消),已回退 open 待重领", name, t.ID, intent.ID)
 		}
 		return true
 	}
@@ -1033,6 +1202,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
 		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
+		e.noteLLMUnavailableReason(t, string(reason))
 		if sleepCtx(workCtx, retryBackoff) {
 			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
 		}

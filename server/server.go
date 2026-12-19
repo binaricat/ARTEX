@@ -148,7 +148,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile: map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
@@ -216,7 +216,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
+		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.mcpEnvOverride) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
@@ -251,8 +251,52 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
+	// 审计类表(llm_records/activity)的保留期清理：此前没有任何保留策略，长期运行
+	// 无限增长（实测 3 GB / 51 万行）。阈值见 db.RetentionFromSettings。
+	s.startRetentionWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
+}
+
+// scopeGateRefresh 是授权门强制集合的周期兜底刷新间隔。范围编辑路径有即时
+// Invalidate，这里只兜「任务新建/终态转换/外部改库」这类没走编辑入口的变更。
+const scopeGateRefresh = 60 * time.Second
+
+// Shutdown stops every background worker this server started and waits for them
+// to unwind. Callers must close the Manager (and its database) only AFTER this
+// returns; otherwise in-flight workers keep retrying writes against a closed
+// pool, which both pollutes the log and can race filesystem cleanup.
+//
+// Ordering matters: task runtimes own the planner/worker loops, the archive
+// worker owns the wake channel and the retention worker owns the audit tables.
+// Cancelling the shared context stops all of them, but only the waits below
+// prove they have actually returned.
+func (s *Server) Shutdown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if s.engine != nil {
+		s.engine.Shutdown(ctx)
+	}
+	// The archive worker blocks on s.ctx.Done() or a wake, so it observes the
+	// parent cancellation on its own; wait for it explicitly.
+	done := make(chan struct{})
+	go func() {
+		s.archiveWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+	} else {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Printf("[server] shutdown timed out waiting for the task-archive worker")
+		}
+	}
+	// Side-question snapshots are flushed by their own goroutines; give them the
+	// same chance to finish before the caller tears the data directory down.
+	s.waitSideQuestions(ctx)
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -287,6 +331,21 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.Run(s.ctx, t)
 		}
 	}
+	// 授权门：按恢复的任务列表装上代理强制集合，并用 60s 周期兜底覆盖
+	// 「任务新建/转终态/编辑范围」之外的变更路径（编辑路径另有即时 Invalidate）。
+	s.m.RefreshScopeGate(s.ctx, m.List())
+	go func() {
+		t := time.NewTicker(scopeGateRefresh)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-t.C:
+				s.m.RefreshScopeGate(s.ctx, m.List())
+			}
+		}
+	}()
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
@@ -313,6 +372,27 @@ func (s *Server) agentRunSeconds(key string) int {
 		return 1200
 	}
 	return a.RunSecs
+}
+
+// chatTurnBudget is the wall-clock hard cap for one chat turn (main-agent turn or
+// standalone conversation turn) when no other budget governs it. Task main-agent
+// turns have NO budget otherwise (agentcore Options.MaxDuration is not set for
+// them), so a hung LLM call or a blocked tool previously left chatBusy stuck and
+// every later message 409'd until restart. A normal multi-tool turn runs minutes,
+// not half an hour — default 1800s. ARTEX_CHAT_TURN_TIMEOUT_SECONDS overrides,
+// clamped to [60, 7200] so a typo cannot wedge every turn or defeat the backstop.
+func (s *Server) chatTurnBudget() time.Duration {
+	const def, min, max = 1800, 60, 7200
+	if n, err := strconv.Atoi(os.Getenv("ARTEX_CHAT_TURN_TIMEOUT_SECONDS")); err == nil {
+		if n < min {
+			n = min
+		}
+		if n > max {
+			n = max
+		}
+		return time.Duration(n) * time.Second
+	}
+	return def * time.Second
 }
 
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
@@ -541,15 +621,44 @@ func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
 // knows whether to add a config, activate one, or pick one for this conversation
 // — rather than a flat "not configured" that hides which of those it is.
 func (s *Server) chatUnavailableReason() string {
-	if s.m.pg != nil {
-		if profiles, err := s.m.pg.ListProfiles(); err == nil && len(profiles) == 0 {
-			return "尚未配置 LLM：请到 系统 → LLM 配置 添加一个配置"
-		}
-		if active, err := s.m.pg.ActiveProfile(); err == nil && active == nil {
-			return "没有已激活的 LLM 配置：请到 系统 → LLM 配置 激活一个，或在本对话为该会话指定一个配置"
+	if s.m.pg == nil {
+		return chatReasonNotReady
+	}
+	profiles, listErr := s.m.pg.ListProfiles()
+	var hasActive bool
+	var activeErr error
+	if listErr == nil {
+		if active, err := s.m.pg.ActiveProfile(); err != nil {
+			activeErr = err
+		} else {
+			hasActive = active != nil
 		}
 	}
-	return "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
+	return chatReasonFor(len(profiles), hasActive, listErr, activeErr)
+}
+
+const (
+	chatReasonNoProfile = "尚未配置 LLM：请到 系统 → LLM 配置 添加一个配置"
+	chatReasonNoActive  = "没有已激活的 LLM 配置：请到 系统 → LLM 配置 激活一个，或在本对话为该会话指定一个配置"
+	chatReasonNotReady  = "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
+)
+
+// chatReasonFor is the pure decision behind chatUnavailableReason: it maps the
+// profile-table state to the operator-facing message.
+//
+// Pure on purpose. The test that pinned these three messages used to empty
+// llm_profiles to reach the "nothing configured" state — and since tests run
+// against whatever database DSN() points at, running the suite deleted a real
+// installation's LLM profiles (2026-11-03: 8 profiles lost in this repo's dev
+// DB). A pure function is testable in all three states without touching a table.
+func chatReasonFor(profileCount int, hasActive bool, listErr, activeErr error) string {
+	if listErr == nil && profileCount == 0 {
+		return chatReasonNoProfile
+	}
+	if listErr == nil && activeErr == nil && !hasActive {
+		return chatReasonNoActive
+	}
+	return chatReasonNotReady
 }
 
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
@@ -654,6 +763,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/metrics", s.metrics)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
@@ -749,6 +859,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	s.registerFindingTraffic(mux)
+	s.registerScopeGate(mux) // 授权门：任务范围强制的读写端点
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
@@ -1419,6 +1530,8 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	ScopeEnforced        bool     `json:"scope_enforced"`              // 授权门:true=强制任务范围(未声明主机的出站请求被拒)。默认 false 保持既有行为。
+	AuthorizationBasis   string   `json:"authorization_basis"`         // 授权依据引用(工单号/合同/书面同意),仅声明与审计。
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1470,6 +1583,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
+		ScopeEnforced:   req.ScopeEnforced, AuthorizationBasis: strings.TrimSpace(req.AuthorizationBasis),
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1484,6 +1598,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	if req.ScopeEnforced {
+		log.Printf("[scope-gate] 任务 #%s 启用范围强制（授权依据: %s）", t.ID, req.AuthorizationBasis)
+		s.m.RefreshScopeGate(s.ctx, s.m.List())
+	}
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
@@ -3555,7 +3673,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
-	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
+	// Hard wall-clock backstop for the turn. cancel stays registered in chatCancel
+	// (manual stop / task delete / shutdown path); the timeout child derives from it
+	// and carries the named abort cause so captureRunSession renders a clean
+	// 「本轮对话超过墙钟上限已中止」 result activity instead of a raw context error.
+	// The existing ctx.Err() != nil guard below already suppresses the raw-error
+	// activity when the budget fires. finishTaskChat's cancel(AbortChatTurnFinished)
+	// on the parent is unaffected — the child deadline does not cancel the parent.
+	turnCtx, turnCancel := context.WithTimeoutCause(ctx, s.chatTurnBudget(), agent.AbortChatTurnTimeout)
+	ctx = intercept.WithReviewContext(turnCtx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()
@@ -3592,6 +3718,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// handler returns immediately and the browser never needs to hold the request.
 		go func() {
 			defer func() {
+				turnCancel() // release the timeout child's timer
 				s.finishTaskChat(t.ID, cancel)
 			}()
 			// emit every step (thinking/tool_use/tool_result/text/result) so the main
@@ -3619,6 +3746,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := s.fallbackChat(t, req.Message)
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
+	turnCancel()
 	s.finishTaskChat(t.ID, cancel)
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
 }

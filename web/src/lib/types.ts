@@ -1480,3 +1480,33 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+// ---- 授权门（任务范围强制）----
+
+// TaskScopeGate 是 GET /api/tasks/{id}/scope-gate 的形状。enforced=true 时
+// 未声明主机的出站会被代理层与工具层拦截。declared 复用 TaskScopeRow（后端按同一
+// 字段名序列化）——协议层只认 domain 与 net 两类；icp/keyword 参与覆盖度统计但不参与
+// 强制判定。
+export interface TaskScopeGate {
+  enforced: boolean;
+  authorization_basis: string;
+  declared: TaskScopeRow[];
+}
+
+// TaskScopeGateUpdate 是 PUT 的请求体：开关 + 授权依据 + 可选的手动增删条目。
+export interface TaskScopeGateUpdate {
+  enforced: boolean;
+  authorization_basis: string;
+  add?: { kind: string; value: string }[];
+  remove?: number[];
+  reason?: string;
+}
+
+// TaskScopeGateResult 是 PUT 的返回：实际生效的开关、新增条目、删除的 id、逐条错误。
+export interface TaskScopeGateResult {
+  enforced: boolean;
+  authorization_basis: string;
+  added?: { kind: string; domain?: string; net?: string; value?: string }[];
+  removed?: number[];
+  errors?: Record<string, string>;
+}

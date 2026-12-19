@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/Autumn-27/artex/db"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -159,7 +159,8 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	// 测试运行也要走代理：否则 UI 里"测试工具"会绕过授权门与流量记录。
+	tc := &actool.ToolContext{WorkingDir: s.m.dir, Env: s.scopeProxyEnv()} // run in the project dir, like a real call
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -366,6 +367,11 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
+	// 授权门：脚本子进程自己的 HTTP 客户端也必须走代理，否则 Python 直接联网
+	// 就能绕过代理门（与 agent 的 Bash 环境一致）。
+	if pe := s.scopeProxyEnv(); len(pe) > 0 {
+		sessionEnv = append(sessionEnv, pe...)
+	}
 	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -438,6 +444,12 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
+	// 授权门（进程内检查）：自定义 HTTP 工具不经过代理时会绕过代理门，
+	// 所以在发起请求前先按同一套语义核对目标主机。
+	if msg := scopeDenialMessage(s.m, req.URL.Hostname()); msg != "" {
+		logScopeDenial("自定义 HTTP 工具", req.URL.Hostname(), nil)
+		return actool.Errorf(msg), nil
+	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
@@ -458,10 +470,13 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
+//
+// 授权门：当任务启用了范围强制且工具没有显式指定代理时，强制走记录代理——
+// 这样即使进程内检查被绕过，代理门仍会拦下范围外主机（结构性强制 + 流量入库）。
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
+	if spec.UseRecordingProxy || (proxyStr == "" && s.m.ScopeActive()) {
 		if addr := s.m.ProxyAddr(); addr != "" {
 			proxyStr = "http://" + addr
 			caFile = s.m.ProxyCACert()

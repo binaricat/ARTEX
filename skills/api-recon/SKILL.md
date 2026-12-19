@@ -408,6 +408,16 @@ stub 检查：外层 `response_code` 与拦截器门一致；flat codes 与 tree
 
 ---
 
+## 交接：从侦察到攻击（攻击技能族）
+
+recon 的终点是攻击的起点。Phase 5 落库之后：
+
+1. **可疑信号写进资产 props**：发现注入嫌疑点（排序/过滤/查询参数）、上传端点（multipart/attach）、越权嫌疑参数（id/uid/orderId）、SSRF 嫌疑参数（url/fetch/callback）时，在对应 endpoint 资产的 props 里标注 `attack_surface`，供后续意图直接锚定。
+2. **攻击由技能族承接**：加载 **attack-playbook**（攻击总纲）做攻击面分类与路线组合，具体利用按其路由表挂 injection-exploit / authz-bypass / file-upload-exploit / ssrf-exploit / xss-exploit / brute-force。
+3. **本技能红线不因交接改变**：recon 阶段仍只录接口不做漏洞测试；攻击阶段的边界与禁止以 attack-playbook 及具体攻击技能为准。
+
+---
+
 ## 通用说明
 
 - **框架无关**：webpack/Vite/Angular lazy load 方法相同

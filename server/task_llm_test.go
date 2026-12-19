@@ -540,6 +540,93 @@ func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 	}
 }
 
+// A 404 that names the gateway's own upstream routing failure is not a
+// deterministic rejection of THIS request, so it gets the same-provider retries.
+func TestTaskLLMStreamRetriesGatewayEnvelopeError(t *testing.T) {
+	defer withZeroRetryBackoff()()
+	provider := &flakyThenOKProvider{
+		failCount: 1,
+		failErr: errors.New(`openai-responses: status 404: {"error":{"message":"openai_error",` +
+			`"type":"bad_response_status_code","param":"","code":"bad_response_status_code"}}`),
+	}
+	hooks := taskLLMStreamHooks{
+		current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			return db.TaskLLMTransition{}, nil
+		},
+	}
+	if _, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks)); err != nil {
+		t.Fatalf("gateway envelope error must be retried, got: %v", err)
+	}
+	if provider.calls != 2 {
+		t.Fatalf("provider calls=%d, want 2 (one retry)", provider.calls)
+	}
+}
+
+// 413 走网关信封(type=bad_response_status_code)回来时，必须仍然按「请求过大」处理：
+// 相同请求重放没有意义，要交给 reactive 压缩兜底，而不是在同 provider 上白烧 4 次。
+// 这是 2026-11-01 整夜 11 次 413 各重试 4 次的成因（具体状态码被笼统信封启发式覆盖）。
+func TestTaskLLMStreamDoesNotRetryOversizedRequest(t *testing.T) {
+	defer withZeroRetryBackoff()()
+	provider := &flakyThenOKProvider{
+		failCount: 99,
+		failErr: errors.New("openai-responses: status 413: {\"error\":{\"message\":\"openai_error\"," +
+			"\"type\":\"bad_response_status_code\",\"param\":\"\",\"code\":\"bad_response_status_code\"}}"),
+	}
+	hooks := taskLLMStreamHooks{
+		current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			return db.TaskLLMTransition{}, nil
+		},
+	}
+	if _, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks)); err == nil {
+		t.Fatal("expected the oversized-request failure to surface")
+	}
+	if provider.calls != 1 {
+		t.Fatalf("413 must not be retried on the same provider: calls=%d, want 1", provider.calls)
+	}
+}
+
+// 冷却中的配置不能把整条链钉死：链上当前条目被熔断时，改用其后的第一个 ready 且
+// 未冷却的条目；链序不变、不写库，冷却结束即自动回落。
+func TestPickChainProfileAfter(t *testing.T) {
+	// 实测过的链序：4/exhausted, 2/ready(active), 7/exhausted, 11/ready, 1/ready
+	chain := []db.TaskLLMProfile{
+		{ProfileID: 4, Position: 0, Status: "quota_exhausted"},
+		{ProfileID: 2, Position: 1, Status: "ready"},
+		{ProfileID: 7, Position: 2, Status: "quota_exhausted"},
+		{ProfileID: 11, Position: 3, Status: "ready"},
+		{ProfileID: 1, Position: 4, Status: "ready"},
+	}
+	none := func(int64) bool { return false }
+
+	if got, ok := pickChainProfileAfter(chain, 2, none); !ok || got != 11 {
+		t.Fatalf("want 11 after 2, got %d ok=%v", got, ok)
+	}
+	// 11 也在冷却 → 跳过它取 1
+	cool11 := func(id int64) bool { return id == 11 }
+	if got, ok := pickChainProfileAfter(chain, 2, cool11); !ok || got != 1 {
+		t.Fatalf("want 1 when 11 is cooling, got %d ok=%v", got, ok)
+	}
+	// 两个都冷却 → 失败开放，调用方保持原配置
+	all := func(int64) bool { return true }
+	if got, ok := pickChainProfileAfter(chain, 2, all); ok {
+		t.Fatalf("all cooling must fail open, got %d", got)
+	}
+	// 已是最后一个 ready → 不回绕
+	if got, ok := pickChainProfileAfter(chain, 1, none); ok {
+		t.Fatalf("must not wrap around, got %d", got)
+	}
+	// 当前配置不在链上（例如已被替换）→ 不猜，交给调用方
+	if got, ok := pickChainProfileAfter(chain, 99, none); ok {
+		t.Fatalf("unknown anchor must fail open, got %d", got)
+	}
+}
+
 func TestEngineReadyForTaskOverride(t *testing.T) {
 	t.Parallel()
 	e := &Engine{}

@@ -4,6 +4,207 @@
 
 ## [Unreleased]
 
+### 技能体系
+
+#### 新增的功能
+
+- **探针判定可靠性（把「请求被拒绝」与「条件不成立」分开）**：审查发现 35 个探针里 30 个是「发一个请求、看一次结果」就下结论，且只有 5 个的代码里出现过限流/拦截相关字样。这会导致一类隐蔽的误报：请求被 429 / WAF 拦截页 / 验证码 / 502 拒绝时，响应体同样是空的，探针会把它当成「条件不成立」——盲注逐位读会读出半截内容然后报告「值到此结束」，结论是假的但看起来像真的。新增共用判定层 `scripts/probe_core.py`：`ProbeSession`（统一限速、重试、拦截识别——429/5xx/传输错误/WAF 特征页/验证码，拦截抛 `Blocked` 而不是静默返回空）、`robust_baseline`（中位数 + MAD）、`timing_threshold`。`blind_sqli_probe.py` 与 `timing_sqli_probe.py` 已接入：逐位读取改为三态（命中 / 未命中 / 不确定），请求无效时立即中止并标注 `INCOMPLETE: stopped by <原因>`，已读部分不计入漏洞段；时间差阈值由「中位数×3 + max(极差×3, 0.05s)」改为「中位数×3 + max(MAD×6, 0.05s)」——实测 7 个基线采样里含一个 0.90s 离群点时，旧算法阈值被推到 0.66s 会漏掉真实的 0.24s 延迟，新算法阈值仍是 0.11s。回归新增一项**反向对照**（记分卡 46 → 47，当前 47/47）：起一个前 16 次转发、之后返回 429 的代理，断言探针必须报告不完整并给出原因、B4 不计入漏洞段。SKILL.md 新增「判定可靠性（先于任何利用手法）」一节，含五条硬性要求（基线先行 / 请求有效性检查 / 遇拦截即中止 / 多次采样用 MAD / 命中需可重复）；reference.md 补充 MAD 与极差的对比。其余 33 个探针保持原样可用，但没有这层保护——文档中已注明人工复核时注意请求有效性。
+
+- **注入深度补全（从「能判别」到「能读取」）**：此前注入类只有判别型探针（`injection_probe.py` 回答「这里能不能注入」），缺少「能读到多深」的验证能力——尤其在无报错回显场景（统一错误页、异步接口、WAF 抹掉回显）判别本身都可能失效。新增五个深度探针与对应靶场，回归记分卡 41 → 46 项（当前 46/46）。①**盲注逐位读**（`blind_sqli_probe.py`，七段）：布尔差分 → 报错关闭变体仍可判 → `substr` 逐位读出目标值 → UNION 读表 → 堆叠注入写入标记并回读；载荷需闭合外层 `LIKE '%…%'`。②**ORDER BY 注入**（`orderby_sqli_probe.py`）：列名位无法用引号闭合，用 `case when` 让两列互换、观察**返回顺序翻转**判别，并可逐位读值。③**时间差注入**（`timing_sqli_probe.py`）：注入对 heavy 表的笛卡尔积子查询（3000 行自连接实测约 0.24s，基线 0.00s），判定只看耗时；阈值按「基线中位数×3 + max(波动×3, 0.05s)」而非固定余量，且要求重放稳定 + 规模可控。④**WAF 黑名单绕过**（`waf_bypass_probe.py`）：靶场模拟「只删关键字、不做参数化」的单趟黑名单，双写 `UNUNIONION` 删中间后拼回 `UNION` 即绕过——用实证说明「过滤存在 ≠ 安全」，并验证参数化版本绕过不成立。⑤**JSON 内嵌注入**（`json_sqli_probe.py`）：值先 JSON 解码再拼进 SQL 的两层解析语义，同时记录「非字符串类型被拒」这一正向事实。靶场新增 `/api/products`（含 `/noerr` 无报错变体与 `/secure`）、`/api/orders?sort=`、`/api/lookup?ip=`、`/api/filter?tag=`、`POST /api/coupon`，共享一个 sqlite 库使 UNION 读表与堆叠写入真实发生。SKILL.md 新增「专项 — 注入深度」章节（含顺序建议与更严的数据处理纪律），reference.md 新增「M. 深度手法速查」与「N. 为什么有 WAF 不等于安全」对照表；attack-playbook 路由表新增「注入深度」一行；docs 与 CI 计数同步。
+
+- **注入类攻防策略扩充（XXE / CRLF 响应头注入 / CSV 公式注入 + 攻防速查）**：针对「注入的进攻与防御策略仍不足」，给 injection-exploit 补三个此前只在 reference 提过名字、没有靶场与探针的注入类别，并在 SKILL.md 新增「注入类型 × 攻防速查」表（攻击信号 / 修复要点 / 靶场端点 / 探针）。①**XXE**：靶场 `/api/import`（漏洞版展开 DTD 外部实体，沙箱只允许读靶场自建的诱饵文件，读不到系统文件）与 `/api/import/secure`（拒绝 DTD/ENTITY）；探针 `scripts/xxe_probe.py` 用诱饵标记串判定「真的读到内容」，只看 200 不算。②**CRLF 响应头注入**：靶场 `/go?next=`（漏洞版把 next 原样写进 Location 头，`%0d%0a` 拆出 `X-Injected` 响应头）与 `/go/secure`（拒绝 CR/LF 与非相对路径），探针 `scripts/crlf_probe.py`；同时补充邮件头注入同族说明与防御。③**CSV 公式注入**：靶场 `/export/reviews.csv`（漏洞版原样导出 `=1+1` 单元格）与 `/export/reviews/secure.csv`（前缀单引号中和），探针 `scripts/csv_probe.py`（用纯算术载荷，无外连副作用）。三者都配「漏洞版命中 + 加固版拒绝」双向基线，回归记分卡 38 → 41 项（当前 41/41）。attack-playbook 路由表新增「XXE / 头注入 / CSV 注入」一行；docs/攻击技能族.md 与 CI 计数同步；技能点名表补充 xxe / 外部实体 / dtd / crlf / 响应拆分 / 响应头注入 / csv 注入 / 公式注入等信号词。
+
+- **攻击技能族最后四个「只有方法论、没有靶场」的技能补齐**：记分卡由 34 项增至 38 项，当前 38/38。此前 graphql-exploit、deserialization-exploit、cache-poisoning、component-exploit 只有方法论文档，没有可回归的靶场与探针，agent 加载后只能手写请求、质量取决于当次发挥。①**GraphQL**（scripts/graphql_probe.py）：靶场补 /graphql（introspection 开启、字段建议、别名批量、无凭据可读他人订单）与 /graphql/secure（introspection 关闭、鉴权生效），探针跑七段判定并守住「请求预算 ≤40」；按技能纪律，introspection 开着只算低危事实，高危项落在无凭据越权上。②**pickle 反序列化**（scripts/deser_probe.py）：靶场补 /deserialize（真的调用 pickle.loads）与 /deserialize/secure（拒绝），探针用**只调用 time.sleep 的无害 gadget** 的时间差证明可达——这正是技能文档强调的「格式回显不等于反序列化执行」：靶场实测漏洞版 2.00s、加固版 0.00s、垃圾载荷 0.01s，三者可区分。③**缓存投毒**（scripts/cache_poison_probe.py）：靶场补 /cache/page（缓存键只有路径、忽略 X-Forwarded-Host）与 /cache/page/secure（no-store），探针四段判定中「二次无头命中」才算投毒成立——第一次回显只说明有反射。④**组件管理端未授权**（scripts/component_probe.py）：靶场补 /actuator/env（未授权读到含数据库密码的环境变量）与 /secure（403），探针判定标准是「响应里确实有非空凭据内容」而不是「返回 200」或「版本对得上」，对应技能纪律「版本匹配 ≠ 漏洞」；报告里敏感值脱敏，回归项显式检查明文密钥没有落进报告。⑤技能点名表新增四条优先规则：组件的具体产品名（actuator/nacos/shiro…）排在通用鉴权词「未授权」之前——「actuator/env 未授权能否读到数据库密码」此前会被路由到 authz-bypass。四个技能的 SKILL.md 同步补上脚本引用与完成定义条目。
+
+- **网店 / 游戏站运营者视角的攻击面补全（第四批：DOM 型 XSS、点击劫持）**：记分卡由 32 项增至 34 项，当前 34/34。①**DOM 型 XSS**（xss-exploit 新增专项一节 + scripts/dom_xss_probe.py）：此前 reference 只有四行速查。DOM 型的漏洞在浏览器脚本里，服务端返回的页面本身正常，反射型与存储型的检查方式都发现不了。靶场现补 /dom/search（页面脚本把地址栏参数写入 innerHTML）与 /secure（用 textContent 写入）。探针做静态定位：在页面脚本里追踪「来源（location / URLSearchParams 等）→ 危险写入（innerHTML / eval 等）」的数据流，并刻意保守——页面里同时出现 location 与 innerHTML 但二者无关时不计命中。回归项带反向对照：把加固版页面当作被测目标，数据流判定必须不命中。专项说明两点：`location.hash` 里的内容不会发送给服务端，所以服务端日志与 WAF 都看不到这类攻击；静态定位只能证明代码路径存在，**没有浏览器里的渲染验证不得上报** DOM 型 XSS。②**点击劫持**（misconfig-exploit 新增 Phase 2b + scripts/clickjack_probe.py）：此前只在安全响应头检查里顺带提到。靶场现补 /account/settings（漏洞版无防嵌入头，页面含「一键绑定」类按钮）与 /secure（下发 X-Frame-Options: DENY 与 CSP frame-ancestors 'none'）。探针逐路径检查两道防嵌入头与可点击控件，并在报告里注明：它不带登录状态，控件是否执行敏感操作需要人工确认。③子域接管依赖真实 DNS，本地靶场不覆盖，保持「检测脚本 + 指纹表」的现状，并在 docs/攻击技能族.md 写明。attack-playbook 路由表与技能点名表同步新增 DOM 型 XSS 与点击劫持的信号词。
+
+- **网店 / 游戏站运营者视角的攻击面补全（第三批：存储型 XSS、路径穿越、登录限流）**：记分卡由 29 项增至 32 项，当前 32/32。①**存储型 XSS**（xss-exploit 新增专项一节 + scripts/stored_xss_probe.py）：此前靶场只有反射型；现补商品评价存储位 /reviews 与展示页 /product/reviews（漏洞版原样输出）及 /secure（转义输出）。专项说明存储型为什么优先测（受害者无需点击、管理员后台预览同样会中）、四个常见存储位，以及「字段出现的所有页面都要看」的判定要求。②**路径穿越**（injection-exploit 新增专项一节 + scripts/traversal_probe.py）：此前 reference 只有一段 payload 清单；现补 /download（漏洞版直接拼接路径）与 /download/secure（规范化后限制在根目录内），探针覆盖编码变体与越界读取。靶场带沙箱：漏洞版只能读到靶场自建目录内的诱饵配置文件，对系统真实文件一律 404。③**登录限流与账号枚举**（brute-force 新增 Phase 4 + scripts/ratelimit_probe.py）：现补 /api/login-limit（无限速）与 /secure（按账号 + 来源滑动窗口限速，超限 429），并让 /login 对不存在的账号返回不同文案（账号可枚举的漏洞版）。④attack-playbook 路由表与技能点名表同步。点名表新增一条优先规则：路径穿越的信号词（../、目录穿越、读到目录外）排在 file-upload-exploit 之前——「下载附件接口能否用 ../ 读到目录外文件」此前会被「附件」一词优先路由到文件上传。回归过程中修掉三个探针自身的判定缺陷：限流探针的加固基线用错了路径变量，导致它一直在对空路径发请求，并靠「两次响应相同」误判通过（现要求两次都是 401 才算基线成立）；存储型 XSS 探针的加固基线证据字段用了宽松正则，把已转义的文本也报成「事件属性存活」；点名表唯一性测试由「一个技能只能一行」改为「一个信号词只能登记一次」，以允许同一技能的词组按需要分在不同优先级。
+
+- **网店 / 游戏站运营者视角的攻击面补全（第二批：账号被盗后的止损与信息泄露）**：第一批补的是「直接拿货」（改价、跳步、回调），这一批补的是「拿到账号之后还能干什么」和「不用漏洞也能读到数据」。靶场与回归按「漏洞版 + 加固版并存」的既有约定扩展，记分卡由 25 项增至 29 项，当前 29/29。①**会话生命周期**（authz-bypass 新增一节 + scripts/session_probe.py）：登出后旧 token 仍有效、改密后旧 token 仍有效、会话 Cookie 无 HttpOnly——账号被盗后用户即使改密也无法把攻击者踢出。②**验证码缺陷**（brute-force 新增一节 + scripts/captcha_probe.py）：同一验证码可重复校验、签发响应里直接返回答案、服务端不校验只靠前端——这三条决定撞库和爆破能不能被挡住。③**敏感信息泄露与 CORS**（misconfig-exploit 新增两节 + scripts/exposure_probe.py）：接口返回 password_hash 等多余字段、报错页带堆栈与路径、备份文件可直接下载、CORS 反射任意 Origin 并允许凭据。④**垂直越权靶场**：此前只有方法论，现补 /api/users（普通用户可调）与 /api/users/secure（角色校验）两个端点，回归项要求「普通用户 403、管理员 200」而非只看到 401。⑤attack-playbook 路由表与技能点名表同步（新增登出、改密、验证码、信息泄露、报错堆栈、备份文件等信号词），点名表去掉一条重复的 brute-force 规则并新增「同一技能只能登记一次」的测试。
+
+- **网店 / 游戏站运营者视角的攻击面补全（CSRF + 支付链 + 撞库）**：针对「订单信息与卡密被注入/伪造支付泄露」的运营诉求，对照运营方梳理的攻击清单补齐三处缺口。①新技能 **csrf-exploit**（此前技能族完全没有 CSRF）：Cookie 会话写端点的「去 token / 改 Origin / SameSite」分段判定，Authorization 头或 localStorage Token 会话标记为经典 CSRF 免疫；scripts/csrf_probe.py 四段判定 + report.json；钓鱼仿冒只做「仿冒页能否向真站发起被接受的跨站写请求」的联动口径。②**logic-abuse 新增支付专章 P0–P5**（隐藏字段改价 / 接口参数改价 / 响应包篡改 / 回调伪造 / 0.01 元替换 / 成功页跳步 / 回调重放，每条附攻击者动作、漏洞信号与修复面），此前 reference 只有一行；scripts/payment_probe.py 覆盖上述各段的服务端判定 + 加固/合法基线共 12 条。③**brute-force 新增撞库（Credential Stuffing）口径**：验证限流键维度（账号×IP×设备）、账号枚举信号、泄露密码检测与新设备二次验证，限定只用测试账号集合。attack-playbook 路由表登记「支付链」「CSRF」两行，docs/攻击技能族.md 同步。靶场 range.py 新增 CSRF 漏洞版（/api/profile）与加固版（/api/profile/secure）、支付流程 /shop/*（结算页 /shop/checkout 含隐藏价格字段；下单 /shop/order 漏洞版信任客户端 price 与负数 qty、/shop/order/secure 加固版；支付状态 /shop/status 与 /shop/status/secure；回调 /shop/notify 漏洞版与 /shop/notify/secure 加固版；成功页 /shop/success；模拟支付平台 /shop/pay）；回归记分卡由 23 项增至 25 项（csrf_probe、payment_probe），两项均要求「漏洞版命中 + 加固版拒绝」同时成立，防止判别恒真。当前 25/25。支付专章的浏览器手工自查（F12 的 Elements / Network / Console / Override content）与脚本判定一一对应，运营者无需安装额外工具即可自查改价与步骤跳过。
+
+- **攻击技能族**：此前内置技能只有侦察类（api-recon 明确禁止漏洞利用），worker 发现可疑端点后只能裸用 Bash 自由发挥。新增一套与 api-recon 同规范的利用阶段技能：**attack-playbook**（攻击总纲：攻击面分类、路线组合、技能路由与全族红线）、**injection-exploit**（SQL/NoSQL/命令/SSTI 统一方法论）、**authz-bypass**（未授权/IDOR/垂直越权/JWT/会话缺陷）、**file-upload-exploit**（上传绕过矩阵与验证）、**ssrf-exploit**（协议面/内网探测/云元数据）、**xss-exploit**（上下文判别与执行验证）、**brute-force**（登录/目录/参数限速爆破）。每个技能带分 Phase 流程、完成定义、与 insert_assets / report_finding / traffic_refs 的契约，脚本为 Python3 stdlib-only 参考模板（默认保守限速）。api-recon 的 SKILL.md 增加「交接：从侦察到攻击」一节，侦察产出的可疑信号按 attack_surface 标注进资产 props 后交由技能族承接。设计说明见 docs/攻击技能族.md；启用方式为在 Agent 管理页把技能勾选给 worker / pentest。
+- **攻击技能族第二批（深层技术）**：**component-exploit**（组件/中间件 N-day：指纹确认→无害探针实际触发→最小利用，杜绝「版本匹配即报漏洞」）、**deserialization-exploit**（反序列化：URLDNS/sleep 无害探针，可达性/RCE 面分级结论，禁真 gadget 落地）、**race-condition**（竞态：last-byte 同步/栅栏并发探针，只打自己的可回滚对象，命中即停）、**cache-poisoning**（缓存投毒/欺骗：冷路径自证、二次无头命中判定）、**graphql-exploit**（introspection/字段建议/别名批量+鉴权矩阵）、**logic-abuse**（业务逻辑：状态机还原→非法转移→最小证明，AI 相对扫描器的核心优势面）、**chain-attack**（利用链编排：证据组合、前置排序、环间校验、链叙述上报）。injection-exploit 参考补 XXE 与路径穿越/LFI 节；ssrf-exploit 新增 callback_server.py（唯一 token 回连记账，供 SSRF/反序列化/缓存验证复用）。attack-playbook 路由表同步扩容并新增「链的转折点」规则。
+- **技能族生态（靶场 / 遥测 / 军械库）**：①自证靶场 tools/selftest——stdlib 故意含漏洞应用 + 13 项回归记分卡（技能 lint、SQLi/IDOR/竞态/上传/目录爆破/SSRF 回连检测脚本打靶、靶场语义自检），当前 13/13；回归过程发现并修复 3 个检测脚本真实缺陷（injection_probe GET 请求丢弃 body 参数、payload 未拼接原值、brute 空后缀变点号），idor_diff 增加「同体响应」命中判定与 {id}/{ID} 双占位符。②遥测 tools/telemetry/skill-telemetry.sql + docs/技能遥测.md——基于 skill_usage 账本（含 found=false 未命中）与 findings 的七查进化循环。③工具军械库：宿主机安装 nuclei v3.11.1 / ffuf v2.3.0 / sqlmap 1.10.x（tools/bin，gitignored），tools 表种 kind=shell 声明绑 worker/pentest，新增 tool-armory 技能定义分工与红线（工具只做吞吐与深度，判定标准仍是各攻击技能的无害探针）。
+- **第四批（覆盖缺口 + 工程化）**：①新技能 **misconfig-exploit**（配置类缺陷：开放重定向、CORS 反射+凭据语义、子域接管悬空指纹——止步指纹确认不注册平台资源、安全响应头、目录列表）+ scripts/misconfig_probe.py（五种模式批量探测）。②技能回归进 CI（.github/workflows/skill-regression.yml：py_compile + 13 项记分卡，push/PR 触发 skills/** 或 tools/selftest/** 变更）。③遥测新增 Q8 规划者点名率（意图 summary 含「（技能: 」标记比例）。④杀软共存：docs/杀软共存.md（360/Defender 白名单配置、误报申诉渠道、代码卫生规则清单）；callback_server 默认监听从 0.0.0.0 收紧到 127.0.0.1。
+
+#### 修复的问题
+
+- **网关把「本期额度用尽」包装成 401 时的故障转移**：MiMo/Lark 网关返回 `401 Unauthorized: LLMGateway API key reached its current period usage limit`，而额度判定对 401 一律按鉴权失败排除、`periodUsageCap` 也匹配不到该措辞 → 判定为「不可转移」，任务被钉死在耗尽 profile 上原地空转数小时（实测 task 9 19:42–21:52 零进展）。现在 401 只在**没有周期额度语义**时才按鉴权失败处理，`periodUsageCap` 补 `current/period usage limit|cap|exhausted` 措辞（新增 agent/quota_401_test.go：3 正例 7 负例，含 `invalid api key`/`insufficient_quota`/403/亚分钟窗口不得触发）。
+- **server_logs 混入非法 UTF-8 导致整表读不出来**：一行带本地码页字节的日志（Windows 下 PowerShell 输出的 GBK 字节）会让后续所有日志查询与日志页读取报 `invalid byte sequence for encoding UTF8`。现在写入前做 UTF-8 清洗（非法字节替换为 U+FFFD），丢失位置仍可见。
+- **技能文件路径在 Windows 上返回反斜杠**：`skillRelPath` 用 `filepath.Clean`、`walkSkillFiles` 用 `filepath.Rel`，Windows 下把 `/` 转成 `\\`，与前端按 `/` 建树不一致（TestSkillRelPath/TestExecPython 因此失败）。改用 `path.Clean`/`filepath.ToSlash`，跨平台统一为 `/`。
+
+#### 新增的功能
+
+- **意图技能点名提示**（agent/skillnudge.go）：add_intent 结果里，对未点名技能的意图回候选建议（按信号词映射到攻击技能族，最多 3 个）。动机是实测数据：planner 提示词要求点名后，55 条意图仅 6 条点名（11%），但凡点名的意图 worker 都真实加载了对应技能——瓶颈在点名率，用工具层反馈比提示词约束更硬。
+- **领取后静默回退的日志**（server/engine.go）：runIntent 开局上下文不可用而回退 open 原本无声，现补 info 日志，便于定位同意图被反复领取的循环。
+
+### 规划轮失败自愈（2026-11-01 下午）
+
+#### 修复的问题
+
+- **规划失败后不再干等心跳**：`plannerLoop` 只在「边沿触发」或心跳时跑一轮，而规划出错后只打一行日志。前沿为空时不会有任何边沿（没有 worker 收工、没有新发现），任务就一直静置到下一次心跳——实测 14:19:33 规划失败后 2.5 分钟零进展（open/running 意图都是 0），网关抖动频繁时每个失败轮都要赔上一整个心跳周期。现在失败轮自己安排重试：15s 起步线性退避，上限取任务心跳间隔（保证不比现状更慢），成功一轮清零。
+
+#### 实测效果（同一次网关故障中的完整自愈链）
+
+```
+14:18:43 [task-llm] task 9 配置 #2 连续失败已熔断，暂时改用链上其它配置   ← 熔断
+14:24:23 [llmpool] 恢复熔断状态: 配置 #2 冷却至 14:49:33                ← 状态跨重启存活
+14:24:26 [task-llm] task 9 配置 #2 冷却中,本次改用链上 #11              ← 链内切换
+14:26:05 llm_records: ok/mistral-large (profile 11)                   ← 恢复出成果
+14:27:07 [planner] task 9 规划完成                                    ← 规划轮成功
+14:27:19 activity: work#1 领取意图并执行                               ← 任务继续推进
+```
+
+对照：改动前同样的「网关 500 No available channel」会让任务在同一模型上钉死 30 分钟以上，而链上还有 2 个 ready 配置从未被使用。
+
+
+
+
+### 授权门 UI、API 扩展与 WebSocket 技能（2026-11-03 午后）
+
+#### 新增
+
+- **任务详情「授权范围」tab**：开关范围强制、填写授权依据、查看已声明范围（类型/值/来源/依据，逐行待删确认）、手动添加条目。主机类（根域/子域/IP/网段/企业）与统计类（备案号/关键词）在界面上区分并分别计数——后者不参与强制判定。
+- **PUT /api/tasks/{id}/scope-gate 支持 add[]/remove[]**：UI 因此可以自己完成范围声明，不必绕道 agent 工具；新增条目 source='manual'（来源可审计），返回逐条错误，部分失败可见而非静默。
+- **WebSocket 滥用技能族**（补齐 9 类清单）：`range_ws.py` 用 stdlib 手写 RFC6455（不引入依赖），`/ws` 不校验 Origin 且消息层不校验频道归属，`/ws-secure` 两者都校验；探针 5 项（CSWSH、跨频道订阅 + 3 条基线，保证命中非恒真）。
+- **记分卡 20 → 21 项全绿**（技能 lint 23 个）。
+
+#### 契约对齐
+
+- 后端 `declared` 用前端既有 `TaskScopeRow` 的字段名（task_id/company_id/company_name）序列化，不再造第二份近似类型。
+- `TestScopeGateAPIAddRemove`：真库驱动 PUT→GET→remove，并固定 root_domain 的归一化行为（`api.scope-test.example` 存为可注册根域 `scope-test.example`——这正是声明根域的语义）。
+
+#### 清理
+
+- exe 备份 18 个共 858MB → 保留最新 2 个 + `.prev`/`.noembed`，释放 628MB。
+
+### 授权门绕过修补（2026-11-03）
+
+#### 修复的绕过路径
+
+- **自定义 HTTP 工具直连**：tools 表 kind='http' 的工具只在 `use_recording_proxy` 为真时走记录代理，否则直连 → 完全绕过授权门。现在：① 发起请求前按同一套语义做进程内主机核对（范围外直接拒绝并给出声明方任务 id）；② 门启用且工具未显式指定代理时强制改走记录代理（结构性强制 + 流量入库）；用户显式配置的代理仍被尊重（进程内检查兜底）。
+- **自定义 Python 脚本工具**：子进程没有继承代理 env，脚本里的 HTTP 客户端直连联网。现在注入与 agent Bash 同构的代理 env（HTTP(S)_PROXY/ALL_PROXY/NODE_USE_ENV_PROXY + CA 变量组）。
+- **UI「测试工具」路径**：测试运行构造的 ToolContext 不带 env → 同样绕过。现在测试运行也带代理 env。
+- **MCP stdio 子进程**：MCP 服务自己的出站不受门约束。现在启动 stdio MCP 时注入代理 env（用户显式配置的同名变量优先）。
+- **共享判定**：多任务并集判定收敛到 `scopegate.CoversAny`（纯函数，单测覆盖），代理门与进程内检查共用同一语义——不会出现「代理放行但工具拒绝」的不一致。
+
+#### 测试
+
+- scopegate.CoversAny 4 项；server 侧 5 项（拒绝消息、门启停状态、并集语义、代理 env 形状、http 工具代理选择）；共 9 项新测试。
+
+#### 仍未覆盖的面（明示）
+
+- 远程 MCP（http/sse）服务端的自身出站不受本机门约束——那是用户自建的外部基础设施。
+- 浏览器类 MCP（自带浏览器内核）可访问任意地址，网关层无法代为拦截；如需强制，应在网络出口层做白名单。
+- Bash 层仍是 best-effort（命令文本提取主机名，变量拼接/IPv6/跳板中转不识别），主保证来自代理门。
+
+### 报告质量与遥测（2026-11-03）
+
+#### 新增的功能
+
+- **report_finding 支持复现步骤与修复建议**：新增可选字段 `repro_steps` / `fix_hint`，作为结构化块并入 evidence（`## 复现步骤` / `## 修复建议`）——不用改库结构，报告页与导出都直接能看到。没有复现步骤的报告等于不可复现，没有修复建议的报告对防守方不可行动。
+- **重复发现标记（软去重）**：`report_finding` 返回增加 `duplicate_of` / `duplicate_note`。同探索里已有同 vulnclass+name 的确认漏洞时，本条**仍照常落库**（一次调用 = 一条发现是既有契约，两条测试钉着它；拒绝上报还会让模型漏报真漏洞），但会带上既有那条的 id 与提示，让报告侧可归并、让模型改用既有那条补证据，而不是新开一条。
+- **按技术类发现率遥测**：skill-telemetry.sql 新增 Q9（技能 × 该技能任务里的 findings，找「加载了但没产出」的技能）、Q10（多技能任务的链完整率与产出密度）、Q11（新技能族采用追踪）。
+
+#### 修复的问题
+
+- **去重查错了列**：`FindDuplicateFinding` 按 `exploration_nodes.exploration_id` 过滤，调用点却传 task id——两者在本库并不相等（实测 111→127、37→40、113→129），导致去重静默失效、理论上还可能撞到别的任务。现在传探索 id，参数改名 `explorationID` 并在两端注明这个坑，测试同时钉住「传 task id 应当查不到」。
+
+#### 测试
+
+- `TestFindDuplicateFinding`（真库：同名判重、不同名/不同类不判重、task id 查不到）；`TestReportFindingAtomicContract` 等既有契约测试保持通过（软去重不破坏「一次调用一条发现」）。
+
+### 技能族深化批次（2026-11-03，Phase 2+3）
+
+- **6 个新技术技能族**（每个含 SKILL.md 边界/方法论/契约 + stdlib 探针 + 靶场端点）：request-smuggling（CL.TE desync 独立前后端靶场）、oauth-flow-abuse（redirect_uri 前缀绕过/授权码复用/state 缺失）、nosql-injection（$ne/$regex/$gt + 标量基线）、prototype-pollution（__proto__ 无守卫合并 → /config 可见）、password-reset-poisoning（X-Forwarded-Host 投毒 → 模拟收件箱验证）、cache-deception（.js 后缀私有数据 + 可缓存 + 匿名可读）。
+- **记分卡 13 → 20 项全绿**：新增走私靶场（前后端解析不一致的真 desync）、6 探针检查、二阶注入内联检查（/profile 存储 → /admin/view 第二 SQL 上下文触发）。修 harness 的 GBK 解码崩溃（Windows 默认编码吃掉探针 UTF-8 输出 → 显式 utf-8+replace）。
+- **reference 扩展**：authz-bypass 增 JWT 深化表（none 变体/HS-RS 混淆/kid/jku/弱密钥）；injection-exploit 增二阶注入节。
+- **skillnudge 关键词**扩到新技能族（走私/oauth/原型污染/nosql/重置投毒/缓存欺骗）。
+- **planner v4**（DB 版本化提示词）：技能点名清单扩到 21 家族分组 + 新增「多技能协同：单意图单主技能，跨技能组合用 chain-attack 点名、后步挂 parent」段。
+- **worker/pentest 可见性**：6 新技能开放（24/21 家族），Skill 清单 8000 字符预算内降级为 name-only（不丢弃，设计内）。
+
+### 授权门：任务范围强制（2026-11-02）
+
+#### 新增的功能
+
+- **两层范围强制**：任务可声明授权范围（复用 task_scope 表）与授权依据（authorization_basis，工单/合同引用），`scope_enforced=true` 时未声明主机的出站请求被拦截：
+  - **代理层（主闸门）**：记录代理在 Requestheaders 阶段直接 403 未声明主机（`X-Artex-Scope-Gate: denied`），不连上游。多强制任务按保守并集放行（worker 共享进程级代理，无法按连接归属任务；精度损失见文档）。
+  - **Bash/WebFetch 层（best-effort）**：从命令文本提取域名/IPv4 字面量，范围外主机在工具调用前被拒并回纠偏说明。覆盖 `--noproxy`/ssh/nc 等非代理通道；已知漏拦面（变量拼接、IPv6、跳板中转）在 docs/授权与范围.md 明示。
+- **API**：`GET/PUT /api/tasks/{id}/scope-gate`；任务创建接收 `scope_enforced` + `authorization_basis`。默认 false，存量任务与旧客户端行为不变。
+- **缓存与失效**：范围按任务缓存 30s，强制集合 60s 兜底；`add_task_scope` 与门状态编辑即时失效；数据库故障 fail-closed。
+- **匹配语义**（scopegate 包）：域名=相等或后缀（`example.com` 覆盖 `a.example.com`，不误伤 `notexample.com`）；IP/CIDR=网段包含；company 展开为名下资产域与网段。
+
+#### 测试
+
+- scopegate 匹配 4 用例；代理门端到端 2 用例（403+拒绝头 / 放行无头）；db 层 4 用例（加载/缓存/失效、fail-closed、默认不强制、TTL）；Bash 层 3 用例（提取、拦截/放行、未启用透传）。
+- 修复过程中发现并修正：`task_scope.net` 是 CIDR 类型，`COALESCE(net,'')` 直接报类型错误导致门加载整体 fail-closed（测试抓住）。
+
+#### 语义边界
+
+- 这道门保护的是「任务只打声明的目标」。它不判断目标本身的合法性（授权真伪由 authorization_basis 的引用承载，人工核验）；默认关闭，需显式启用。
+
+### 故障转移与审计写库加固（2026-11-01 下午）
+
+#### 修复的问题
+
+- **413 被网关信封启发式吞掉，白烧重试**：网关（new_api）把「请求过大」也包成 `type=bad_response_status_code`，而 `isRetryableStreamError` 先判「网关信封 → 可重试」，于是已经写好的「413 不可重试、交给 reactive 压缩兜底」永远走不到。实测整夜 11 次 413 各重放 4 次完全相同的请求。现在尺寸/上下文类判定排在信封启发式之前（具体状态码优先于笼统启发式），404 类上游路由故障仍可重试。
+- **任务链只认额度耗尽，不认上游不可用**：任务链路径返回裸 provider，既不回写熔断器也不查冷却状态，于是「网关 500 No available channel for model X」时整条链钉死在那一个模型上——实测停摆 6 分钟以上，而链上还有 2 个 ready 配置从未被使用（实测所有角色 `llm_profile_id` 均为 NULL，任务链就是热路径）。现在链上调用逐次失败回写进程级熔断器，`current()` 在链上当前条目冷却时临时改用链内下一个就绪且未冷却的条目（链本身不动，窗口过后自动回落）。
+- **冷却窗口短于一次调用的重试预算**：首档冷却 1 分钟，而一次调用跑满同 provider 重试要 1.5–2.5 分钟，于是窗口总在调用还没结束时就到期，下一个逻辑调用又选中刚刚证明不可用的后端。现在冷却期内再次失败会把窗口从这次失败起重算（不顺延 trips）。
+
+#### 新增的功能
+
+- **审计写库有上限**（`InsertLLMRecordCtx` + `ledgerWriteTimeout=3s`）：`record()` 在 Stream/Complete 的返回路径上同步执行，llm_records 一旦被锁（维护期 VACUUM FULL、DDL）或库变慢，不设上限会连模型调用一起卡住。超时只丢这一条记录（账本本就是 best-effort），保住运行链路。
+
+#### 运维与实测数据
+
+- VACUUM FULL 回收：llm_records 3093 MB → 684 MB、activity 511 MB → 51 MB、整库 3893 MB → 1024 MB（E 盘可用 19 GB → 21 GB）。注意不要在服务启动期间手工跑 VACUUM：它持有 SHARE UPDATE EXCLUSIVE，会把启动期的 schema 迁移卡住；且 `job_kill` 杀不掉 psql 子进程，要用 `pg_terminate_backend`。
+- 实测（单实例锁 + 保留策略上线后）：整夜 bind 失败 0 次 / backend listening 1 次（此前 172 次失败、93 次异常退出）；终态并发冲突 22 次 → 0 次；熔断器在单实例修复后 0 次触发（此前 126 次，那本是双实例打架的症状）；规划者技能点名率 23% → 68%（工具层候选提示上线后）。
+### 进程与数据治理（2026-11-01）
+
+#### 新增的功能
+
+- **单实例互斥锁**（cmd/artex/instlock*.go）：启动时对 data 目录加 OS 级独占锁（Windows `LockFileEx` / Unix `flock`），拿不到锁的第二个实例打印一句明确日志后**以退出码 0 干净退出**，不再进入 store/engine 初始化。这修的是今晚实测的事故：两个 artex 并存 → 抢不到端口的那个先执行 `ResetRunningIntents()` 把正在运行的实例手里的 running 意图重置成 open → 同一意图被多个 worker 重复执行、终态写入报 `state changed concurrently`；start.bat 随后 60s 一次重启，累计 172 次 bind 失败 / 93 次异常退出。
+- **审计表保留策略**（db/retention.go + server/retention_worker.go）：`llm_records` / `activity` 此前只有「删除任务」时才顺带清行，长期运行无限增长（实测 llm_records 3 GB / 1.3 万行、activity 57.7 万行 / 510 MB）。新策略启动即跑一次、之后每 6 小时：报文保留 3 天（超期只清 `request_body/response_body/raw_request/raw_response`，token/延迟/状态等元数据保留）、整行保留 30 天、activity 保留 30 天；三项可用 settings 的 `llm_record_payload_days` / `llm_record_retention_days` / `activity_retention_days` 单独设为 0 关闭。
+- **LLM 记录写入侧截断**（db/commands.go）：实测出现过单行 157 MB 的记录（整轮请求 + 原始 SSE 帧全量落库）。现在四个大字段各截断到 256 KiB（按 rune 边界回退，尾部标注总字节数），排障仍能看到请求/响应的形态与长度。
+- **同 api key 的链条目一起熔断**（db/task_context.go）：网关额度按 key 计，同一 key 下的另一个 profile 必然同时失效。一个条目被判额度耗尽时，链上同 `(base_url, api_key)` 的其它 ready 条目一并标记 `quota_exhausted`，避免链先切到它、再撞一次完全相同的 401（实测 4→7 白费一个链位）。
+- **测试配置兜底**（config/config.go）：`Path()` 增加了「向上查找同时含 go.mod 与 config.json 的仓库根」的兜底，`go test ./db` 这类在包目录下运行的命令不再需要手工设 `ARTEX_PG_DSN`；生产（二进制旁有 config.json）不受影响。
+### 运行时会话治理
+
+#### 新增的功能
+
+- **重复调用熔断**（agent/breaker.go）：一次 run 内同一工具、同一参数（JSON 归一化后同键）放行上限 3 次，此后同参调用直接拦截并回注「换策略」指令。来源是 task 9 实测：单意图一轮重复 list_assets 1625 次烧光预算。worker / chat / mainagent 三条运行路径全部接入（guard → 悬空承诺续跑 → 熔断逐层包裹），内层改写过的参数按改写后形态判重；纯委托 Stop，不影响续跑判定。
+- **领取后静默回退补日志**（server/engine.go）：runIntent 开局发现执行上下文已不可用（暂停/删除/取消）时把意图回退 open 原本无声——正是 task 9 里同意图被 work#1/2/3 反复领取（#4663 33 分钟内 12+ 次）、终态落库竞态 20 次的可疑通道，现补 info 日志，部署后即可定位是哪类取消在驱动循环。
+
+#### 修改的功能
+
+- **内置 agent 提示词默认值**：worker/pentest 追加「主机环境与防空转纪律」（PowerShell 环境、批量工作先 Write python 脚本再执行、同参 3 次必换策略、长参数截断的拆分办法）；planner 追加「意图文案纪律」（summary ≤60 字，细节进 fact/资产 props，断点续跑只写一句话增量）；mainagent 追加「反轮询纪律」。注意：内置模板只对新建库播种，存量库的对应 agent 提示词已通过版本化追加同步（worker v2 / planner v3 / mainagent v2 / pentest v2）。
+
+### LLM 适配层
+
+#### 修复的问题
+
+- **工具调用参数在部分网关下被丢弃**：OpenAI-Responses 网关有两种投递方式——标准方式先发 `response.output_item.added`（仅含 id / 名称），再用大量 `response.function_call_arguments.delta` 逐片传参数；有些代理则完全不发 delta，把完整参数直接放在 `output_item.added` / `output_item.done` 上。适配层此前只从 `function_call_arguments.delta` 累积参数，于是在后一种网关上**每次工具调用都以空 `{}` 入参落地**，表现为「summary 不能为空」「invalid tool input: missing required property」等一连串报错，规划者反复重试、任务整体停摆。现改为两种投递方式都能还原出完整的工具入参。
+- **长参数被网关中途截断时静默降级为空对象**：部分网关会把较长的工具参数在流中截断，却仍报告 `status=completed`。此前这种残破参数会被降级成 `{}`，让整轮对话在错误的状态下继续；现在会把非法参数识别为可重试的流错误，交由上层重试，不再污染上下文。
+
+#### 修改的功能
+
+- **norma 依赖内联至 `third_party/norma`**：上游 `github.com/Autumn-27/norma` 已下架，改为随仓库内联（`go.mod` 用 `replace` 指向本地目录），构建不再依赖外部模块，修复也能随主仓库一起维护。
+
+### 模型链路
+
+#### 修复的问题
+
+- **周期型用量上限未触发故障转移**：日 / 周 / 月及「每周期最高 $N」这类**在任务运行期间不会自行解除**的限额，常被网关写成 `rate_limit_error` 返回，此前被当作普通限流，于是留在当前配置上反复重试直到耗尽。现在会识别为额度耗尽并切换到下一个模型配置；而 rpm / tpm、「每分钟」这类秒级、分钟级窗口仍留在当前配置（它们会自行恢复）。
+- **网关包装的 4xx 被误判为确定性拒绝**：聚合网关把上游通道故障包装成 404 返回（`bad_response_status_code` / `get_channel_failed` / 可用渠道不存在），此前一律按「本请求必然失败」处理，导致一次网关抖动就终结整轮规划。现在这类响应会在同一 provider 上重试，同一请求稍后重放即可成功。
+
+### 构建
+
+#### 修改的功能
+
+- **明确本地构建必须带 `-tags embedui`**：不加该标签会走前端桩实现，页面只显示「前端未内嵌到此二进制」，且产物比正式版小约 7 MB。新增 `build.ps1` 并在文档中标注该参数，避免误用默认构建产出。
+
 ## [0.3.12] - 2026-09-17
 
 ### 探索链路播报板

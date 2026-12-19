@@ -1,9 +1,11 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
+	"unicode/utf8"
 )
 
 // CommandRecord is a paired tool_use + tool_result from the activity table
@@ -206,15 +208,45 @@ func (d *DB) EnsureLLMRecordsTable() error {
 	return tx.Commit()
 }
 
+// maxLLMRecordField 是 request_body/response_body/raw_request/raw_response 单字段的
+// 存储上限。实测出现过单行 157 MB 的记录（一轮超大请求 + 原始 SSE 帧全量落库），
+// 直接把 llm_records 撑到 GB 级；而排障真正需要的是「前若干 KB 的形态 + 完整长度」。
+// 截断点按 rune 边界回退，避免切坏 UTF-8；被截断的字段尾部带一行说明。
+const maxLLMRecordField = 256 << 10 // 256 KiB
+
+// clipLLMField 按字节上限截断字符串，且不切坏多字节字符。
+func clipLLMField(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("\n... [truncated, total %d bytes]", len(s))
+}
+
 // InsertLLMRecord stores one LLM call record.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
-	_, err := d.Exec(`
+	return d.InsertLLMRecordCtx(context.Background(), r)
+}
+
+// InsertLLMRecordCtx is InsertLLMRecord with a caller-supplied context, so the
+// audit ledger can never hold a model call hostage: when llm_records is locked
+// (maintenance DDL / VACUUM FULL) or the database is slow, the caller bounds the
+// wait and drops the record instead of stalling the run. The ledger is
+// best-effort by design — failures are logged, never propagated into a run.
+func (d *DB) InsertLLMRecordCtx(ctx context.Context, r *LLMRecord) error {
+	_, err := d.ExecContext(ctx, `
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
-		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
-		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+		r.Status, nullIfEmpty(r.Error),
+		nullIfEmpty(clipLLMField(r.RequestBody, maxLLMRecordField)),
+		nullIfEmpty(clipLLMField(r.ResponseBody, maxLLMRecordField)),
+		nullIfEmpty(clipLLMField(r.RawRequest, maxLLMRecordField)),
+		nullIfEmpty(clipLLMField(r.RawResponse, maxLLMRecordField)))
 	return err
 }
 

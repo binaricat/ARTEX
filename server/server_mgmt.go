@@ -1531,9 +1531,11 @@ func skillRelPath(file string) (string, string) {
 		return "", "invalid path: must be relative with no empty segments"
 	}
 	// 4. Normalize and final safety re-check after Clean.
-	//    filepath.Clean removes redundant separators and resolves single dots.
-	clean := filepath.Clean(file)
-	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+	//    用 path.Clean 而不是 filepath.Clean：技能路径始终是 URL 风格的 "/" 分隔，
+	//    走 filepath 会在 Windows 上把 "/" 转成 "\\"，导致同一个技能在 Windows 上传/
+	//    读取时路径形态与 Linux 不一致（前端按 "/" 建树，返回反斜杠会错位）。
+	clean := path.Clean(file)
+	if clean == "." || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
 	return clean, ""
@@ -1554,6 +1556,7 @@ func walkSkillFiles(root string) ([]string, error) {
 		if relErr != nil || rel == "." {
 			return nil
 		}
+		rel = filepath.ToSlash(rel) // Windows 的 Rel 返回 "\\" 分隔，统一成 "/"（前端按 "/" 建树）
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
 		} else {

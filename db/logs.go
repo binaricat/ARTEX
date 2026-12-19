@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DBLog is one persisted backend log row from the server_logs table.
@@ -14,12 +16,25 @@ type DBLog struct {
 	Text      string
 }
 
+// sanitizeLogText replaces invalid UTF-8 bytes with U+FFFD. server_logs.text is a
+// PostgreSQL TEXT column (UTF-8 only): a single row carrying raw local-codepage
+// bytes — e.g. a Windows/PowerShell command whose output was captured in GBK —
+// poisons every later read, making log queries and the log viewer fail with
+// "invalid byte sequence for encoding UTF8". Sanitizing at the write edge keeps
+// the whole table readable; the replacement char still shows that bytes were lost.
+func sanitizeLogText(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
 // InsertLog appends one log line and returns its auto-assigned id.
 func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	var id int64
 	err := d.QueryRowContext(context.Background(),
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
-		level, tag, text,
+		sanitizeLogText(level), sanitizeLogText(tag), sanitizeLogText(text),
 	).Scan(&id)
 	return id, err
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -19,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/scopegate"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -56,8 +59,10 @@ type Task struct {
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"`        // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool                   `json:"coverage_enabled"`              // 资产覆盖度功能开关(创
+	ScopeEnforced        bool                   `json:"scope_enforced"`                // 授权门:强制任务范围(见 docs/授权与范围.md)
+	AuthorizationBasis   string                 `json:"authorization_basis,omitempty"` // 授权依据引用(工单/合同/书面同意建时定,默认开)
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -219,9 +224,11 @@ type Manager struct {
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	traffic     *traffic.Traffic               // process-wide recording proxy (may be nil)
+	scopeGate   *pgdb.ScopeGate                // 任务授权范围缓存（代理/工具强制点共用）
+	scopeCheck  atomic.Pointer[scopeCheckerFn] // 当前强制判定（代理门 + 进程内检查共用）
+	enrich      *enrich.Engine                 // engine-side asset auto-completion (DNS/HTTP)
+	interceptor *intercept.Interceptor         // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -374,6 +381,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m.scopeGate = pgdb.NewScopeGate(pg)
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -733,9 +741,101 @@ func (m *Manager) HostTools() []actool.CoreTool {
 	return m.traffic.Tools()
 }
 
-func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
-func (m *Manager) PG() *pgdb.DB              { return m.pg }
-func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
+func (m *Manager) Assets() *pgdb.AssetStore   { return m.assets }
+func (m *Manager) PG() *pgdb.DB               { return m.pg }
+func (m *Manager) Traffic() *traffic.Traffic  { return m.traffic }
+func (m *Manager) ScopeGate() *pgdb.ScopeGate { return m.scopeGate }
+
+// RefreshScopeGate rebuilds the proxy-layer authorization decision from the
+// current live task list. It is the ONLY writer of the proxy gate, so the
+// semantics live in one place:
+//
+//  1. No scope-enforced task → uninstall the gate (fail-open, legacy behavior).
+//  2. One enforced task → allow exactly its declared scope.
+//  3. Several enforced tasks → conservative UNION: a host declared by any
+//     enforced task passes. The proxy cannot attribute a connection to a task
+//     (workers share one process-wide proxy), so per-task isolation is not
+//     achievable here; the union keeps enforcement while never blocking a
+//     declared host. Precision loss is documented in docs/授权与范围.md.
+//
+// Callers run this whenever tasks load/reload and after scope edits; cheap
+// enough (per enforced task one cached set lookup) to also run on a timer.
+func (m *Manager) RefreshScopeGate(ctx context.Context, tasks []*Task) {
+	check := m.scopeChecker(ctx, tasks)
+	if check == nil {
+		m.scopeCheck.Store(nil)
+		if m.traffic != nil {
+			m.traffic.SetScopeGate(nil)
+		}
+		return
+	}
+	m.scopeCheck.Store(&check)
+	if m.traffic != nil {
+		m.traffic.SetScopeGate(check)
+	}
+}
+
+// scopeCheckerFn is the shared host→(allowed, taskIDs) predicate shape.
+type scopeCheckerFn func(string) (bool, []int64)
+
+// scopeChecker builds the host→(allowed, taskIDs) predicate for the tasks that
+// currently enforce scope. Shared by the proxy gate (structural enforcement) and
+// the in-process checks in the custom-tool / MCP executors, so both sides judge
+// identically — a host the proxy allows must not be rejected by a tool, and vice versa.
+// Returns nil when no task enforces scope (gate uninstalled → legacy behaviour).
+func (m *Manager) scopeChecker(ctx context.Context, tasks []*Task) scopeCheckerFn {
+	var enforced []*Task
+	for _, t := range tasks {
+		if t != nil && t.ScopeEnforced && !isTerminalStatus(t.Status) {
+			enforced = append(enforced, t)
+		}
+	}
+	if len(enforced) == 0 {
+		return nil
+	}
+	return func(host string) (bool, []int64) {
+		var sets []*scopegate.Set
+		var ids []int64
+		for _, t := range enforced {
+			tid, err := strconv.ParseInt(t.ID, 10, 64)
+			if err != nil {
+				continue
+			}
+			set, on, _ := m.scopeGate.Get(ctx, tid)
+			if !on {
+				continue
+			}
+			sets = append(sets, set)
+			ids = append(ids, tid)
+		}
+		var out []int64
+		for _, i := range scopegate.CoversAny(sets, host) {
+			out = append(out, ids[i])
+		}
+		return len(out) > 0, out
+	}
+}
+
+// ScopeActive reports whether any running task currently enforces an authorization
+// scope. When false, egress paths behave exactly as before the gate existed.
+// nil-receiver safe: the custom-tool executors are exercised in tests with a bare
+// &Server{} (no Manager), and a nil Manager must read as "no gate" rather than panic.
+func (m *Manager) ScopeActive() bool { return m != nil && m.scopeCheck.Load() != nil }
+
+// ScopeAllows reports whether host is covered by the enforced scope union and
+// which tasks declared it. With no gate installed it allows everything (legacy
+// behaviour); with a gate installed it is the single source of truth for the
+// in-process egress checks (custom HTTP tool, MCP launches).
+// nil-receiver safe (see ScopeActive).
+func (m *Manager) ScopeAllows(host string) (bool, []int64) {
+	if m == nil {
+		return true, nil
+	}
+	if p := m.scopeCheck.Load(); p != nil {
+		return (*p)(host)
+	}
+	return true, nil
+}
 
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
@@ -845,7 +945,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		ScopeEnforced:   pt.ScopeEnforced, AuthorizationBasis: pt.AuthorizationBasis,
+		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }

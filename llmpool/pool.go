@@ -232,6 +232,12 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
+	// An upstream stall (idle watchdog) must move on to the next profile even though
+	// the cancellation shows up as a context error. Checked BEFORE the cancellation
+	// guard because a stall is exactly "no answer", not "the caller gave up".
+	if errors.Is(err, llm.ErrStreamStalled) {
+		return true
+	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}

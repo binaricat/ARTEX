@@ -93,7 +93,32 @@ func Path() string {
 			return c
 		}
 	}
+	// 3b. 开发态兜底：向上找仓库根（该目录同时有 go.mod 与 config.json）。
+	// `go test ./db` 这类命令的工作目录是包目录，既不是仓库根也不是可执行文件目录，
+	// 否则每条测试都得手工设 ARTEX_PG_DSN。要求同目录存在 go.mod，避免误捡上层的
+	// 无关 config.json。生产（二进制旁有 config.json）不会走到这里。
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for i := 0; i < 4; i++ {
+			dir = filepath.Dir(dir)
+			if dir == "" || dir == "." || dir == filepath.Dir(dir) {
+				break
+			}
+			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
+				continue
+			}
+			if c := filepath.Join(dir, "config.json"); fileExists(c) {
+				return c
+			}
+		}
+	}
 	return candidates[0]
+}
+
+// fileExists reports whether path exists and is a regular file.
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 // Load reads and parses the config file. A missing/unreadable file yields a zero

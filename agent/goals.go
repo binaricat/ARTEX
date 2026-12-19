@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
@@ -101,6 +102,10 @@ func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, d
 	return DecomposeGoalsWithProvider(ctx, prov, dataDir, goalText, desc, as, ts, taskID, false, 0, emit)
 }
 
+// goalDecomposeTimeout bounds the goal-decomposition LLM step so a hung provider
+// cannot strand a freshly-created task before the engine ever runs it.
+const goalDecomposeTimeout = 3 * time.Minute
+
 // DecomposeGoalsWithProvider is the task-runtime variant used when a task has an
 // ordered provider chain. It preserves the same tools and write behavior while
 // letting the caller own provider selection/failover. maxTokens is the profile's
@@ -109,6 +114,12 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if prov == nil {
 		return nil
 	}
+	// 目标分解是「任务已创建」到 engine.Run 之间唯一的一步。若 LLM 端点挂死/半开连接
+	// （实测：Magpie 路由抖动时 socket 无错误也不返回），没有超时就会永久挂住——任务永远
+	// 停在 created、意图无人领取、界面没有任何报错。这里加有界超时；超时后走调用方的
+	// 「原始目标作单目标」回退，任务照常启动（降级而非卡死，且失败可见）。
+	ctx, cancel := context.WithTimeout(ctx, goalDecomposeTimeout)
+	defer cancel()
 	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
