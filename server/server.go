@@ -262,6 +262,43 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 // Invalidate，这里只兜「任务新建/终态转换/外部改库」这类没走编辑入口的变更。
 const scopeGateRefresh = 60 * time.Second
 
+// Shutdown stops every background worker this server started and waits for them
+// to unwind. Callers must close the Manager (and its database) only AFTER this
+// returns; otherwise in-flight workers keep retrying writes against a closed
+// pool, which both pollutes the log and can race filesystem cleanup.
+//
+// Ordering matters: task runtimes own the planner/worker loops, the archive
+// worker owns the wake channel and the retention worker owns the audit tables.
+// Cancelling the shared context stops all of them, but only the waits below
+// prove they have actually returned.
+func (s *Server) Shutdown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if s.engine != nil {
+		s.engine.Shutdown(ctx)
+	}
+	// The archive worker blocks on s.ctx.Done() or a wake, so it observes the
+	// parent cancellation on its own; wait for it explicitly.
+	done := make(chan struct{})
+	go func() {
+		s.archiveWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+	} else {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Printf("[server] shutdown timed out waiting for the task-archive worker")
+		}
+	}
+	// Side-question snapshots are flushed by their own goroutines; give them the
+	// same chance to finish before the caller tears the data directory down.
+	s.waitSideQuestions(ctx)
+}
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {

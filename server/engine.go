@@ -359,6 +359,48 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Unlock()
 }
 
+// Shutdown cancels every task's long-lived runtime context and waits for all of
+// their goroutines (planner, workers, deadline coordinator) to return.
+//
+// This is the process-wide counterpart of StopTask: StopTask tears down exactly
+// one task because the user deleted it, while Shutdown tears down everything
+// because the server itself is going away. Without it, cancelling the parent
+// context is not enough on its own — nothing waits for the goroutines to
+// actually unwind, so a caller that closes the database next still races
+// in-flight planner/worker writes (observed as "sql: database is closed"
+// retries after Close, and as t.TempDir cleanup failing with "directory not
+// empty" in tests).
+func (e *Engine) Shutdown(ctx context.Context) {
+	e.runtimeMu.Lock()
+	runtimes := make([]*taskRuntime, 0, len(e.runtimes))
+	for _, rt := range e.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	e.runtimeMu.Unlock()
+
+	for _, rt := range runtimes {
+		rt.cancel()
+	}
+	// Wait for every runtime, but never longer than the caller allows: a stuck
+	// LLM call must not turn shutdown into a hang.
+	done := make(chan struct{})
+	go func() {
+		for _, rt := range runtimes {
+			rt.wg.Wait()
+		}
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Printf("[engine] shutdown timed out with %d task runtime(s) still draining", len(runtimes))
+	}
+}
+
 // cancelExec cancels a task's current per-task exec context (any in-flight
 // planner.Plan / worker.Execute), if present. Shared by Pause and the settle
 // sequence's hard-drain backstop.

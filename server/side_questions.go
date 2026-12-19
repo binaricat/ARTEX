@@ -110,6 +110,27 @@ func (s *Server) initSideQuestions() {
 	}()
 }
 
+// waitSideQuestions waits for the snapshot publisher goroutine started by
+// initSideQuestions to finish flushing and return. Shutdown calls it before the
+// data directory is torn down so a late snapshot write cannot race cleanup.
+//
+// side.done is closed on both startup paths (immediately when there is no
+// database, otherwise by the goroutine's defer), so this is safe to call once.
+func (s *Server) waitSideQuestions(ctx context.Context) {
+	if s == nil || s.side == nil || s.side.done == nil {
+		return
+	}
+	if ctx == nil {
+		<-s.side.done
+		return
+	}
+	select {
+	case <-s.side.done:
+	case <-ctx.Done():
+		log.Printf("[btw] shutdown timed out waiting for the snapshot publisher")
+	}
+}
+
 func (s *Server) flushSideSnapshots() {
 	if s.side == nil || s.m.pg == nil {
 		return
